@@ -1,0 +1,5 @@
+# 运行时数据文件
+.ups_control.log
+.ups_history.json
+.ups_notify_queue.json
+.ups_power_state
