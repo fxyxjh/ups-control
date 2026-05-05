@@ -75,7 +75,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 # 默认关机命令（按 type）
 DEFAULT_REMOTE_CMDS: Dict[str, str] = {
     "windows": 'shutdown /s /t 5 /c "UPS battery low, shutdown by ups_control"',
-    "synology": "poweroff",
+    "synology": "sudo poweroff",
     "linux": "sudo poweroff",
 }
 
