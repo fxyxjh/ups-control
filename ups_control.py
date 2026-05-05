@@ -1358,7 +1358,6 @@ def serve_web(controller: UpsController, args):
         from http.server import HTTPServer, BaseHTTPRequestHandler
 
         class UpsHandler(BaseHTTPRequestHandler):
-            controller = controller
 
             def do_GET(self):
                 if self.path == "/api/status":
@@ -1457,6 +1456,7 @@ setInterval(fetchStatus, 3000);
                 self.end_headers()
                 self.wfile.write(html.encode())
 
+        UpsHandler.controller = controller
         server = HTTPServer((bind, port), UpsHandler)
         log.info(f"Web 状态页启动: http://{bind}:{port}")
         log.info(f"API 接口: http://{bind}:{port}/api/status")
