@@ -242,9 +242,6 @@ class Notifier:
         # Webhook 通知（微信/钉钉/企业微信等）
         cls._send_webhook(msg_type, message)
 
-        # 写入 Hermes 告警文件（Hermes 监控此文件转发到微信）
-        cls._write_alert_file(msg_type, message)
-
         # 写入队列文件（带文件锁）
         try:
             import fcntl
@@ -312,18 +309,6 @@ class Notifier:
             urllib.request.urlopen(req, timeout=10)
         except Exception as e:
             log.error(f"Webhook 通知发送失败: {e}")
-
-    @classmethod
-    def _write_alert_file(cls, msg_type: str, message: str):
-        """写入 Hermes 告警触发文件，Hermes 监控此文件并转发到微信"""
-        alert_file = HOME / ".ups_alert.txt"
-        try:
-            content = f"【UPS {msg_type}】{message}\n{datetime.now().isoformat()}\n"
-            with open(alert_file, "a") as f:
-                f.write(content)
-        except Exception as e:
-            log.error(f"写入告警文件失败: {e}")
-
 
 # ============================================================
 #  RemoteHostsManager — 远程主机管理
