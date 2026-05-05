@@ -987,6 +987,8 @@ class UpsController:
         print(f"  轮询间隔: {poll}s  关机延迟: {delay}s  低电量阈值: {low_bat}%")
         if self.config.get("shutdown_vms", True):
             print(f"  VM 关机: 提前 {vm_lead}s 关闭虚拟机")
+            if self.config.get("restart_vms_on_ac_restore", True):
+                print(f"  VM 重启: 市电恢复后自动启动")
         remote_count = len(RemoteHostsManager.get_enabled())
         if remote_count > 0:
             print(f"  远程主机: {remote_count} 台（SSH 关机）")
