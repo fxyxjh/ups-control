@@ -1049,9 +1049,14 @@ class UpsController:
                 HistoryManager.add("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
                 log.info("✅ 市电已恢复")
                 Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
-                # 自动启动之前关闭的虚拟机（如果配置开启且宿主机未关机）
-                if self.config.get("restart_vms_on_ac_restore", True) and vms_shutdown_triggered:
+                # 自动启动之前关闭的虚拟机
+                restart_enabled = self.config.get("restart_vms_on_ac_restore", True)
+                log.info(f"VM 重启检查: restart_enabled={restart_enabled}, vms_shutdown={vms_shutdown_triggered}")
+                if restart_enabled and vms_shutdown_triggered:
+                    log.info("条件满足，调用 _start_vms()...")
                     self._start_vms()
+                else:
+                    log.info("跳过 VM 重启（条件不满足）")
 
             if now_online:
                 battery_seconds = 0
@@ -1238,9 +1243,12 @@ class UpsController:
     def _start_vms(self):
         """恢复供电后自动启动虚拟机（优先 vm_auto_start_names，否则回退 vm_names）"""
         vm_names = self.config.get("vm_auto_start_names", [])
+        log.info(f"_start_vms: vm_auto_start_names={vm_names}")
         if not vm_names:
             vm_names = self.config.get("vm_names", [])
+            log.info(f"_start_vms: 回退 vm_names={vm_names}")
         if not vm_names:
+            log.info("_start_vms: 无 VM 需启动，返回")
             return
 
         log.info(f"市电已恢复，尝试启动虚拟机: {', '.join(vm_names)}")
