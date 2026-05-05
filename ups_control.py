@@ -239,6 +239,9 @@ class Notifier:
         # 邮件通知
         cls._send_email(msg_type, message)
 
+        # Webhook 通知（微信/钉钉/企业微信等）
+        cls._send_webhook(msg_type, message)
+
         # 写入队列文件（带文件锁）
         try:
             import fcntl
@@ -287,6 +290,25 @@ class Notifier:
             server.quit()
         except Exception as e:
             log.error(f"邮件发送失败: {e}")
+
+    @classmethod
+    def _send_webhook(cls, msg_type: str, message: str):
+        """发送 Webhook 通知（微信/钉钉/企业微信机器人等）"""
+        cfg = UpsConfig.load().get("notify", {})
+        webhook_url = cfg.get("webhook_url", "")
+        if not webhook_url:
+            return
+        try:
+            import urllib.request
+            payload = json.dumps({
+                "msgtype": "text",
+                "text": {"content": f"【UPS {msg_type}】\n{message}"},
+            }).encode()
+            req = urllib.request.Request(webhook_url, data=payload,
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10)
+        except Exception as e:
+            log.error(f"Webhook 通知发送失败: {e}")
 
 
 # ============================================================
