@@ -57,6 +57,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "shutdown_vms": True,
     "vm_shutdown_lead": 30,
     "vm_names": [],
+    "vm_auto_start_names": [],
     "remote_shutdown_timeout": 30,
     "restart_vms_on_ac_restore": True,
     "notify": {
@@ -843,8 +844,12 @@ class RemoteShutdown:
         """关闭一台远程主机，返回 (name, success, detail)"""
         name = host_info["name"]
         shutdown_cmd = RemoteHostsManager.get_shutdown_cmd(host_info)
-        # 使用 nohup 后台执行关机命令，避免 SSH 因远端关机而挂起
-        bg_cmd = f"nohup {shutdown_cmd} > /dev/null 2>&1 &"
+        host_type = host_info.get("type", "linux")
+        # Windows 关机命令本身就是异步的，无需 nohup；Linux/Synology 用 nohup 避免 SSH 挂起
+        if host_type == "windows":
+            bg_cmd = shutdown_cmd
+        else:
+            bg_cmd = f"nohup {shutdown_cmd} > /dev/null 2>&1 &"
         cmd = cls._ssh_cmd(host_info, bg_cmd)
         timeout = UpsConfig.load().get("remote_shutdown_timeout", 30)
         delay = host_info.get("shutdown_delay", 0)
@@ -1218,8 +1223,8 @@ class UpsController:
     # ----------------------------------------------------------
 
     def _start_vms(self):
-        """启动配置中指定的虚拟机（恢复供电后调用）"""
-        vm_names = self.config.get("vm_names", [])
+        """恢复供电后自动启动 vm_auto_start_names 中配置的虚拟机"""
+        vm_names = self.config.get("vm_auto_start_names", [])
         if not vm_names:
             return
 
