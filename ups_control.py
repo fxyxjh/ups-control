@@ -1586,7 +1586,7 @@ def main():
     sub.add_parser("config", help="查看配置")
 
     p = sub.add_parser("web", help="启动 Web 状态页和 API")
-    p.add_argument("-p", "--port", type=int, default=8080, help="监听端口 (默认 8080)")
+    p.add_argument("-p", "--port", type=int, default=8081, help="监听端口 (默认 8081)")
     p.add_argument("-b", "--bind", default="127.0.0.1", help="绑定地址 (默认 127.0.0.1)")
 
     sub.add_parser("install", help="安装 systemd 服务（需要 root）")
