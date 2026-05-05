@@ -58,6 +58,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vm_shutdown_lead": 30,
     "vm_names": [],
     "remote_shutdown_timeout": 30,
+    "restart_vms_on_ac_restore": True,
     "notify": {
         "enabled": False,
         "webhook_url": "",
@@ -842,7 +843,9 @@ class RemoteShutdown:
         """关闭一台远程主机，返回 (name, success, detail)"""
         name = host_info["name"]
         shutdown_cmd = RemoteHostsManager.get_shutdown_cmd(host_info)
-        cmd = cls._ssh_cmd(host_info, shutdown_cmd)
+        # 使用 nohup 后台执行关机命令，避免 SSH 因远端关机而挂起
+        bg_cmd = f"nohup {shutdown_cmd} > /dev/null 2>&1 &"
+        cmd = cls._ssh_cmd(host_info, bg_cmd)
         timeout = UpsConfig.load().get("remote_shutdown_timeout", 30)
         delay = host_info.get("shutdown_delay", 0)
 
@@ -1021,6 +1024,9 @@ class UpsController:
                 HistoryManager.add("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
                 log.info("✅ 市电已恢复")
                 Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
+                # 自动启动之前关闭的虚拟机（如果配置开启且宿主机未关机）
+                if self.config.get("restart_vms_on_ac_restore", True) and vms_shutdown_triggered:
+                    self._start_vms()
 
             if now_online:
                 battery_seconds = 0
@@ -1204,6 +1210,33 @@ class UpsController:
             Notifier.send("强制关VM", f"⚠ 超时未正常关闭，强制断电: {', '.join(still_running)}")
         except Exception:
             pass
+
+    # ----------------------------------------------------------
+    #  VM 自动启动（恢复供电后）
+    # ----------------------------------------------------------
+
+    def _start_vms(self):
+        """启动配置中指定的虚拟机（恢复供电后调用）"""
+        vm_names = self.config.get("vm_names", [])
+        if not vm_names:
+            return
+
+        log.info(f"市电已恢复，尝试启动虚拟机: {', '.join(vm_names)}")
+        for name in vm_names:
+            try:
+                result = subprocess.run(
+                    ["virsh", "-c", "qemu:///system", "start", name],
+                    capture_output=True, text=True, timeout=10
+                )
+                if result.returncode == 0:
+                    log.info(f"  ✅ VM {name} 已启动")
+                    HistoryManager.add(f"VM_START_{name}", f"虚拟机 {name} 已启动（市电恢复）")
+                else:
+                    err = result.stderr.strip()
+                    log.warning(f"  ⚠ VM {name} 启动失败: {err}")
+            except Exception as e:
+                log.error(f"  ❌ VM {name} 启动异常: {e}")
+        Notifier.send("VM已启动", f"🖥️ 市电已恢复，已启动虚拟机: {', '.join(vm_names)}")
 
     # ----------------------------------------------------------
     #  仪表盘
