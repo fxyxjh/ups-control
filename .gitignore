@@ -3,3 +3,6 @@
 .ups_history.json
 .ups_notify_queue.json
 .ups_power_state
+__pycache__/
+*.pyc
+.claude_task.md
