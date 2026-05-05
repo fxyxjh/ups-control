@@ -971,33 +971,31 @@ class UpsController:
     # ----------------------------------------------------------
 
     def monitor(self):
-        """持续监控 UPS，电池供电超时后自动关机"""
+        """持续监控 UPS，VM/远程提前关机，宿主机低电量关机"""
         poll = self.config.get("poll_interval", 5)
         delay = self.config.get("shutdown_delay", 60)
         low_bat = self.config.get("low_battery_threshold", 20)
         vm_lead = self.config.get("vm_shutdown_lead", 30)
-        host_delay_after_remote = RemoteHostsManager.get_host_shutdown_delay()
 
         battery_seconds = 0
         prev_online = True
         first = True
         vms_shutdown_triggered = False
         remote_shutdown_triggered = False
-        effective_host_delay = delay  # 远程关机后会动态延长
 
         print("╔══════════════════════════════════════════╗")
         print("║     UPS 监控程序已启动                    ║")
         print("╚══════════════════════════════════════════╝")
         print(f"  后端: {self.backend_name}")
-        print(f"  轮询间隔: {poll}s  关机延迟: {delay}s  低电量阈值: {low_bat}%")
+        print(f"  轮询间隔: {poll}s  低电量关机阈值: {low_bat}%")
+        print(f"  宿主机: 仅在电池 ≤ {low_bat}% 时关机")
         if self.config.get("shutdown_vms", True):
-            print(f"  VM 关机: 提前 {vm_lead}s 关闭虚拟机")
+            print(f"  VM 关机: 停电后 {delay - vm_lead}s 关闭虚拟机")
             if self.config.get("restart_vms_on_ac_restore", True):
                 print(f"  VM 重启: 市电恢复后自动启动")
         remote_count = len(RemoteHostsManager.get_enabled())
         if remote_count > 0:
-            print(f"  远程主机: {remote_count} 台（SSH 关机）")
-            print(f"  远程关机后宿主机关机等待: {host_delay_after_remote}s")
+            print(f"  远程主机: {remote_count} 台（停电后 {delay - vm_lead}s SSH 关机）")
         print(f"  按 Ctrl+C 停止监控")
         print()
 
@@ -1026,7 +1024,7 @@ class UpsController:
             if prev_online and not now_online:
                 HistoryManager.add("POWER_LOST", "⚠ 市电中断，切换到电池供电!", info.to_dict())
                 log.warning("⚠ 市电中断！UPS 切换到电池供电")
-                Notifier.send("停电", f"⚠ 市电中断！UPS 切换电池供电，{delay}s 后关机。电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%")
+                Notifier.send("停电", f"⚠ 市电中断！UPS 切换电池供电，电量 ≤{low_bat}% 时关机。当前电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%")
             elif not prev_online and now_online:
                 HistoryManager.add("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
                 log.info("✅ 市电已恢复")
@@ -1039,26 +1037,30 @@ class UpsController:
                 battery_seconds = 0
                 vms_shutdown_triggered = False
                 remote_shutdown_triggered = False
-                effective_host_delay = delay
                 print(f"\r{' ' * 60}\r", end="", flush=True)
                 print(f"\r🟢 市电正常 | 电量: {info.battery_charge:.0f}% | "
                       f"负载: {info.load_percent:.0f}% | "
                       f"输入: {info.input_voltage:.1f}V", end="", flush=True)
             else:
                 battery_seconds += poll
-                remaining = max(0, effective_host_delay - battery_seconds)
                 print(f"\r{' ' * 60}\r", end="", flush=True)
 
-                # 低电量检查
+                # 低电量 → 宿主机最后关机
                 if info.battery_charge <= low_bat:
                     log.warning(f"⚠ 电池电量过低 ({info.battery_charge:.0f}%)，准备关机！")
                     HistoryManager.add("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，触发关机", info.to_dict())
-                    Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，立即关机！")
+                    Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，宿主机立即关机！")
                     self._do_shutdown(info)
                     return
 
+                runtime_str = ""
+                if info.runtime_seconds > 0:
+                    m, s = divmod(int(info.runtime_seconds), 60)
+                    h, m = divmod(m, 60)
+                    runtime_str = f"续航: {h}h{m:02d}m | " if h else f"续航: {m}m{s:02d}s | "
+
                 print(f"\r🔴 电池供电 | 电量: {info.battery_charge:.0f}% | "
-                      f"剩余: {remaining}s | "
+                      f"{runtime_str}"
                       f"负载: {info.load_percent:.0f}% | "
                       f"输入: {info.input_voltage:.1f}V", end="", flush=True)
 
@@ -1081,17 +1083,8 @@ class UpsController:
                         log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
                         Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
                         RemoteShutdown.shutdown_all()
-                        # 宿主机关机 = 当前时间 + 最长 per-host 延时 + 全局等待
-                        effective_host_delay = max(effective_host_delay, battery_seconds + max_remote_delay + host_delay_after_remote)
-                        log.info(f"宿主机关机延时已调整为 {effective_host_delay}s（per-host +{max_remote_delay}s, 全局 +{host_delay_after_remote}s）")
+                        log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
                     remote_shutdown_triggered = True
-
-                if battery_seconds >= effective_host_delay:
-                    log.error(f"═══ 电池供电已达 {effective_host_delay}s，执行关机！═══")
-                    HistoryManager.add("SHUTDOWN", f"电池供电超时 {effective_host_delay}s，执行关机", info.to_dict())
-                    Notifier.send("主机关机", f"🔻 电池供电已达 {effective_host_delay}s，准备关闭宿主机...")
-                    self._do_shutdown(info)
-                    return
 
             prev_online = now_online
             time.sleep(poll)
