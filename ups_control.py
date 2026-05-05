@@ -2,15 +2,18 @@
 """
 APC Back-UPS BK650M2-CH 控制程序
 =================================
-支持多种后端：upower (D-Bus) / apcaccess (apcupsd) / NUT (upsc) / USB HID
+支持多种后端：upower (D-Bus) / apcaccess (apcupsd) / NUT (upsc)
 
 用法:
-  python3 ups_control.py status     查看 UPS 实时状态
-  python3 ups_control.py monitor    持续监控 UPS 状态
-  python3 ups_control.py dashboard  实时仪表盘（每 2 秒刷新）
-  python3 ups_control.py history    显示历史事件
-  python3 ups_control.py config     查看/修改配置
-  python3 ups_control.py install    创建 systemd 服务
+  python3 ups_control.py status                   查看 UPS 实时状态
+  python3 ups_control.py monitor                  持续监控 UPS 状态
+  python3 ups_control.py dashboard                实时仪表盘（每 2 秒刷新）
+  python3 ups_control.py history                  显示历史事件
+  python3 ups_control.py config                   查看/修改配置
+  python3 ups_control.py install                  创建 systemd 服务
+  python3 ups_control.py remote-hosts list        列出远程主机
+  python3 ups_control.py remote-hosts add         添加远程主机
+  python3 ups_control.py remote-hosts remove <id> 删除远程主机
 """
 
 import os
@@ -21,36 +24,63 @@ import signal
 import logging
 import subprocess
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ============================================================
-#  配置
+#  路径常量
 # ============================================================
 
-CONFIG_FILE = Path.home() / ".ups_control.json"
-HISTORY_FILE = Path.home() / ".ups_history.json"
-LOG_FILE = Path("/var/log/ups-control.log") if os.geteuid() == 0 else Path.home() / ".ups_control.log"
-NOTIFY_QUEUE = Path.home() / ".ups_notify_queue.json"
+HOME = Path.home()
+CONFIG_FILE = HOME / ".ups_control.json"
+HISTORY_FILE = HOME / ".ups_history.json"
+REMOTE_HOSTS_FILE = HOME / ".ups_remote_hosts.json"
+LOG_FILE = Path("/var/log/ups-control.log") if os.geteuid() == 0 else HOME / ".ups_control.log"
+NOTIFY_QUEUE = HOME / ".ups_notify_queue.json"
 
-DEFAULT_CONFIG = {
-    "backend": "auto",           # auto / upower / apcaccess / nut / hid
-    "poll_interval": 5,          # 轮询间隔（秒）
-    "shutdown_delay": 60,        # 电池供电持续 N 秒后关机
+# ============================================================
+#  默认配置
+# ============================================================
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "backend": "auto",
+    "poll_interval": 5,
+    "shutdown_delay": 60,
     "shutdown_cmd": "/sbin/shutdown -h now",
-    "low_battery_threshold": 20, # 电池电量低于此百分比时强制关机
-    "shutdown_vms": True,        # 关机前先关闭虚拟机
-    "vm_shutdown_lead": 30,      # 提前 N 秒开始关虚拟机（给 VM 留关机时间）
-    "vm_names": [],              # 要关闭的虚拟机名（空=自动检测所有运行的）
-    "notify": {
-        "enabled": False,
-        "webhook_url": "",
-        "email": "",
-    },
-    "history_max": 1000,         # 保留的最大历史记录条数
+    "low_battery_threshold": 20,
+    "shutdown_vms": True,
+    "vm_shutdown_lead": 30,
+    "vm_names": [],
+    "remote_shutdown_timeout": 30,
+    "notify": {"enabled": False, "webhook_url": "", "email": ""},
+    "history_max": 1000,
     "verbose": False,
 }
+
+# 默认关机命令（按 type）
+DEFAULT_REMOTE_CMDS: Dict[str, str] = {
+    "windows": 'shutdown /s /t 5 /c "UPS battery low, shutdown by ups_control"',
+    "synology": "poweroff",
+    "linux": "sudo poweroff",
+}
+
+# ============================================================
+#  远程主机数据结构
+# ============================================================
+
+REMOTE_HOST_SCHEMA = {
+    "name": "主机标识名",
+    "host": "IP 或域名",
+    "port": 22,
+    "user": "SSH 用户名",
+    "ssh_key": "SSH 私钥路径",
+    "type": "系统类型: windows / synology / linux",
+    "enabled": True,
+    "shutdown_cmd": "自定义关机命令（可选，为空则按 type 自动选择）",
+}
+
 
 # ============================================================
 #  日志
@@ -59,131 +89,321 @@ DEFAULT_CONFIG = {
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-    ]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger("ups")
 
+
 # ============================================================
-#  配置管理
+#  UpsConfig — 配置管理
 # ============================================================
 
-def load_config() -> dict:
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text())
-            return {**DEFAULT_CONFIG, **data}
-        except Exception as e:
-            log.warning(f"配置文件读取失败，使用默认配置: {e}")
-    return dict(DEFAULT_CONFIG)
+class UpsConfig:
+    """UPS 控制程序配置管理"""
 
-def save_config(cfg: dict):
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
-    log.info(f"配置已保存到 {CONFIG_FILE}")
+    @classmethod
+    def load(cls) -> dict:
+        if CONFIG_FILE.exists():
+            try:
+                data = json.loads(CONFIG_FILE.read_text())
+                return {**DEFAULT_CONFIG, **data}
+            except Exception as e:
+                log.warning(f"配置文件读取失败，使用默认配置: {e}")
+        return dict(DEFAULT_CONFIG)
 
-def show_config():
-    cfg = load_config()
-    print("╔═══════════════════════════════════════╗")
-    print("║         UPS 控制程序 - 配置           ║")
-    print("╚═══════════════════════════════════════╝")
-    for k, v in cfg.items():
-        if k == "notify" and not v.get("enabled"):
-            print(f"  {k}: 通知功能未启用")
-        elif k == "notify":
-            print(f"  {k}: webhook={v.get('webhook_url','')}, email={v.get('email','')}")
+    @classmethod
+    def save(cls, cfg: dict):
+        CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+        log.info(f"配置已保存到 {CONFIG_FILE}")
+
+    @classmethod
+    def show(cls):
+        cfg = cls.load()
+        hosts = RemoteHostsManager.load()
+        print("╔═══════════════════════════════════════╗")
+        print("║         UPS 控制程序 — 配置           ║")
+        print("╚═══════════════════════════════════════╝")
+        for k, v in cfg.items():
+            if k == "notify":
+                if v.get("enabled"):
+                    print(f"  notify:  webhook={v.get('webhook_url','')}, email={v.get('email','')}")
+                else:
+                    print("  notify:  通知功能未启用")
+            else:
+                print(f"  {k}:  {v}")
+        print()
+        print("╔═══════════════════════════════════════╗")
+        print("║         远程主机列表                   ║")
+        print("╚═══════════════════════════════════════╝")
+        if hosts:
+            for h in hosts:
+                status = "✅" if h.get("enabled") else "⏸"
+                typ = h.get("type", "?").ljust(10)
+                print(f"  {status} [{typ}] {h['name']} ({h['host']}:{h.get('port',22)})")
         else:
-            print(f"  {k}: {v}")
-    print(f"\n  配置文件路径: {CONFIG_FILE}")
+            print("  （无远程主机）")
+        print(f"\n  配置文件路径: {CONFIG_FILE}")
+        print(f"  远程主机文件: {REMOTE_HOSTS_FILE}")
+
 
 # ============================================================
-#  历史记录管理
+#  HistoryManager — 事件历史管理
 # ============================================================
 
-def load_history() -> list:
-    if HISTORY_FILE.exists():
-        try:
-            return json.loads(HISTORY_FILE.read_text())
-        except:
-            return []
-    return []
+class HistoryManager:
+    """UPS 事件历史记录管理"""
 
-def save_history(events: list):
-    HISTORY_FILE.write_text(json.dumps(events[-DEFAULT_CONFIG["history_max"]:], indent=2, ensure_ascii=False))
+    MAX_DEFAULT = 1000
 
-def add_event(event_type: str, message: str, data: dict = None):
-    events = load_history()
-    events.append({
-        "time": datetime.now().isoformat(),
-        "type": event_type,
-        "message": message,
-        "data": data or {},
-    })
-    save_history(events)
-    log.info(f"[{event_type}] {message}")
+    @classmethod
+    def load(cls) -> list:
+        if HISTORY_FILE.exists():
+            try:
+                return json.loads(HISTORY_FILE.read_text())
+            except Exception:
+                return []
+        return []
 
-def push_notify(msg_type: str, message: str):
-    """写入通知队列 + 发送桌面通知"""
-    # 桌面弹窗
-    try:
-        subprocess.run(
-            ["notify-send", "-u", "critical", "-t", "10000",
-             f"UPS {msg_type}", message],
-            timeout=5
+    @classmethod
+    def save(cls, events: list):
+        HISTORY_FILE.write_text(
+            json.dumps(events[-cls.MAX_DEFAULT:], indent=2, ensure_ascii=False)
         )
-    except:
-        pass
-    
-    # 写入队列文件
-    try:
-        import fcntl
-        queue = []
-        if NOTIFY_QUEUE.exists():
-            queue = json.loads(NOTIFY_QUEUE.read_text() or "[]")
-        queue.append({
-            "time": datetime.now().isoformat(),
-            "type": msg_type,
-            "message": message,
-        })
-        queue = queue[-20:]
-        with open(NOTIFY_QUEUE, "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            f.write(json.dumps(queue, ensure_ascii=False, indent=2))
-            fcntl.flock(f, fcntl.LOCK_UN)
-    except Exception as e:
-        log.error(f"写入通知队列失败: {e}")
 
-def show_history(limit=20):
-    events = load_history()
-    if not events:
-        print("暂无历史记录")
-        return
-    print("╔═══════════════════════════════════════╗")
-    print("║         UPS 事件历史                  ║")
-    print("╚═══════════════════════════════════════╝")
-    for ev in reversed(events[-limit:]):
-        t = ev["time"][:19]
-        tp = ev["type"].ljust(10)
-        print(f"  {t} [{tp}] {ev['message']}")
+    @classmethod
+    def add(cls, event_type: str, message: str, data: dict = None):
+        events = cls.load()
+        events.append({
+            "time": datetime.now().isoformat(),
+            "type": event_type,
+            "message": message,
+            "data": data or {},
+        })
+        cls.save(events)
+        log.info(f"[{event_type}] {message}")
+
+    @classmethod
+    def show(cls, limit=20):
+        events = cls.load()
+        if not events:
+            print("暂无历史记录")
+            return
+        print("╔═══════════════════════════════════════╗")
+        print("║         UPS 事件历史                  ║")
+        print("╚═══════════════════════════════════════╝")
+        for ev in reversed(events[-limit:]):
+            t = ev["time"][:19]
+            tp = ev["type"].ljust(10)
+            print(f"  {t} [{tp}] {ev['message']}")
+
 
 # ============================================================
-#  UPS 后端 — 数据采集
+#  Notifier — 桌面通知 + 通知队列
+# ============================================================
+
+class Notifier:
+    """发送桌面通知并写入通知队列"""
+
+    @classmethod
+    def send(cls, msg_type: str, message: str):
+        # 桌面弹窗
+        try:
+            subprocess.run(
+                ["notify-send", "-u", "critical", "-t", "10000",
+                 f"UPS {msg_type}", message],
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+        # 写入队列文件（带文件锁）
+        try:
+            import fcntl
+            queue = []
+            if NOTIFY_QUEUE.exists():
+                queue = json.loads(NOTIFY_QUEUE.read_text() or "[]")
+            queue.append({
+                "time": datetime.now().isoformat(),
+                "type": msg_type,
+                "message": message,
+            })
+            queue = queue[-20:]
+            with open(NOTIFY_QUEUE, "w") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.write(json.dumps(queue, ensure_ascii=False, indent=2))
+                fcntl.flock(f, fcntl.LOCK_UN)
+        except Exception as e:
+            log.error(f"写入通知队列失败: {e}")
+
+
+# ============================================================
+#  RemoteHostsManager — 远程主机管理
+# ============================================================
+
+class RemoteHostsManager:
+    """远程主机关机配置管理"""
+
+    @classmethod
+    def load(cls) -> list:
+        if REMOTE_HOSTS_FILE.exists():
+            try:
+                return json.loads(REMOTE_HOSTS_FILE.read_text())
+            except Exception as e:
+                log.warning(f"远程主机文件读取失败: {e}")
+                return []
+        return []
+
+    @classmethod
+    def save(cls, hosts: list):
+        REMOTE_HOSTS_FILE.write_text(
+            json.dumps(hosts, indent=2, ensure_ascii=False)
+        )
+        log.info(f"远程主机配置已保存到 {REMOTE_HOSTS_FILE}")
+
+    @classmethod
+    def add_interactive(cls):
+        """交互式添加远程主机"""
+        hosts = cls.load()
+        print("╔═══════════════════════════════════════╗")
+        print("║         添加远程主机                   ║")
+        print("╚═══════════════════════════════════════╝")
+        name = input("  名称: ").strip()
+        if not name:
+            print("  ❌ 名称不能为空")
+            return
+        if any(h["name"] == name for h in hosts):
+            print(f"  ❌ 主机 '{name}' 已存在")
+            return
+
+        host = input("  主机地址 (IP/域名): ").strip()
+        if not host:
+            print("  ❌ 主机地址不能为空")
+            return
+
+        port_str = input("  SSH 端口 (默认 22): ").strip()
+        port = int(port_str) if port_str else 22
+
+        user = input("  SSH 用户名: ").strip()
+        if not user:
+            print("  ❌ 用户名不能为空")
+            return
+
+        ssh_key = input("  SSH 私钥路径 (默认 ~/.ssh/id_rsa): ").strip() or "~/.ssh/id_rsa"
+
+        print("  系统类型:")
+        print("    1) windows    — Windows 系统")
+        print("    2) synology   — 群晖 NAS")
+        print("    3) linux      — 通用 Linux")
+        type_choice = input("  选择 (1/2/3, 默认 3): ").strip() or "3"
+        type_map = {"1": "windows", "2": "synology", "3": "linux"}
+        host_type = type_map.get(type_choice, "linux")
+
+        custom_cmd = input("  自定义关机命令（留空按 type 自动选择）: ").strip() or ""
+
+        entry = {
+            "name": name,
+            "host": host,
+            "port": port,
+            "user": user,
+            "ssh_key": ssh_key,
+            "type": host_type,
+            "enabled": True,
+        }
+        if custom_cmd:
+            entry["shutdown_cmd"] = custom_cmd
+
+        hosts.append(entry)
+        cls.save(hosts)
+        print(f"  ✅ 主机 '{name}' 已添加")
+
+    @classmethod
+    def remove(cls, identifier: str):
+        """按名称或序号删除远程主机"""
+        hosts = cls.load()
+        if not hosts:
+            print("  ❌ 没有远程主机")
+            return
+
+        # 先按名称匹配
+        matched = [h for h in hosts if h["name"] == identifier]
+        if matched:
+            hosts.remove(matched[0])
+            cls.save(hosts)
+            print(f"  ✅ 已删除主机 '{identifier}'")
+            return
+
+        # 再按序号匹配
+        try:
+            idx = int(identifier) - 1
+            if 0 <= idx < len(hosts):
+                removed = hosts.pop(idx)
+                cls.save(hosts)
+                print(f"  ✅ 已删除主机 '{removed['name']}' (序号 {identifier})")
+                return
+        except ValueError:
+            pass
+
+        print(f"  ❌ 未找到主机 '{identifier}'")
+
+    @classmethod
+    def list_hosts(cls):
+        """列出所有远程主机"""
+        hosts = cls.load()
+        print("╔══════════════════════════════════════════════════════╗")
+        print("║              远程主机列表                           ║")
+        print("╚══════════════════════════════════════════════════════╝")
+        if not hosts:
+            print("  （无远程主机）")
+            print()
+            print("  添加主机:")
+            print("    python3 ups_control.py remote-hosts add")
+            return
+
+        for i, h in enumerate(hosts, 1):
+            status = "✅ 启用" if h.get("enabled") else "⏸ 禁用"
+            typ = h.get("type", "?").ljust(10)
+            cmd = h.get("shutdown_cmd", "") or DEFAULT_REMOTE_CMDS.get(h.get("type", ""), "")
+            print(f"  [{i}] {h['name']}")
+            print(f"      主机:     {h['host']}:{h.get('port',22)}")
+            print(f"      用户:     {h['user']}")
+            print(f"      类型:     {typ}   {status}")
+            print(f"      SSH 密钥: {h.get('ssh_key','')}")
+            print(f"      关机命令: {cmd}")
+            print()
+
+    @classmethod
+    def get_shutdown_cmd(cls, host: dict) -> str:
+        """获取主机的关机命令"""
+        cmd = host.get("shutdown_cmd", "")
+        if cmd:
+            return cmd
+        return DEFAULT_REMOTE_CMDS.get(host.get("type", "linux"), "sudo poweroff")
+
+    @classmethod
+    def get_enabled(cls) -> list:
+        """获取所有启用的远程主机"""
+        return [h for h in cls.load() if h.get("enabled", True)]
+
+
+# ============================================================
+#  UPS 数据结构
 # ============================================================
 
 class UPSInfo:
     """统一 UPS 数据结构"""
+
     def __init__(self):
-        self.online: bool = False          # 市电是否正常
-        self.battery_charge: float = 0     # 电池电量 %
-        self.battery_voltage: float = 0    # 电池电压
-        self.input_voltage: float = 0      # 输入电压
-        self.output_voltage: float = 0     # 输出电压
-        self.load_percent: float = 0       # 负载 %
-        self.runtime_seconds: float = 0    # 剩余时间（秒）
-        self.temperature: float = 0        # 温度
-        self.model: str = ""               # 型号
-        self.serial: str = ""              # 序列号
-        self.raw: dict = {}                # 原始数据
+        self.online: bool = False
+        self.battery_charge: float = 0
+        self.battery_voltage: float = 0
+        self.input_voltage: float = 0
+        self.output_voltage: float = 0
+        self.load_percent: float = 0
+        self.runtime_seconds: float = 0
+        self.temperature: float = 0
+        self.model: str = ""
+        self.serial: str = ""
+        self.raw: dict = {}
 
     def __str__(self) -> str:
         status = "🔴 电池供电" if not self.online else "🟢 市电正常"
@@ -220,14 +440,17 @@ class UPSInfo:
         }
 
 
+# ============================================================
+#  UPS 后端基类
+# ============================================================
+
 class UpsBackend:
     """UPS 后端基类"""
+
     def detect(self) -> bool:
-        """检测后端是否可用"""
         raise NotImplementedError
 
     def query(self) -> Optional[UPSInfo]:
-        """查询 UPS 状态"""
         raise NotImplementedError
 
     @property
@@ -239,7 +462,6 @@ class UpowerBackend(UpsBackend):
     """通过 upower D-Bus 接口获取 UPS 信息"""
 
     def __init__(self):
-        self._bus = None
         self._ups_path = None
 
     def _get_ups_path(self) -> Optional[str]:
@@ -262,18 +484,15 @@ class UpowerBackend(UpsBackend):
         path = self._get_ups_path()
         if not path:
             return None
-
         try:
             result = subprocess.run(
                 ["upower", "-i", path], capture_output=True, text=True, timeout=10
             )
             if result.returncode != 0:
                 return None
-
             info = UPSInfo()
             info.model = "APC Back-UPS BK650M2-CH"
             info.raw = {}
-
             for line in result.stdout.split("\n"):
                 line = line.strip()
                 if ":" not in line:
@@ -282,7 +501,6 @@ class UpowerBackend(UpsBackend):
                 key = key.strip().lower()
                 val = val.strip()
                 info.raw[key] = val
-
                 if "state" in key:
                     info.online = val.lower() in ("fully-charged", "charging", "pending-charge")
                 elif "percentage" in key:
@@ -291,7 +509,7 @@ class UpowerBackend(UpsBackend):
                     v = 0.0
                     try:
                         v = float(val.split()[0])
-                    except:
+                    except ValueError:
                         pass
                     if "input" in key or "line" in key:
                         info.input_voltage = v
@@ -302,23 +520,21 @@ class UpowerBackend(UpsBackend):
                 elif "load" in key:
                     try:
                         info.load_percent = float(val.replace("%", "").strip())
-                    except:
+                    except ValueError:
                         pass
                 elif "time to empty" in key or "time" in key:
                     try:
                         info.runtime_seconds = float(val.split()[0]) * 3600
-                    except:
+                    except ValueError:
                         pass
                 elif "temperature" in key:
                     try:
                         info.temperature = float(val.split()[0])
-                    except:
+                    except ValueError:
                         pass
                 elif "serial" in key:
                     info.serial = val
-
             return info
-
         except Exception as e:
             log.debug(f"upower -i 失败: {e}")
             return None
@@ -344,10 +560,8 @@ class ApcaccessBackend(UpsBackend):
             )
             if result.returncode != 0:
                 return None
-
             info = UPSInfo()
             info.raw = {}
-
             for line in result.stdout.split("\n"):
                 line = line.strip()
                 if ":" not in line:
@@ -356,57 +570,53 @@ class ApcaccessBackend(UpsBackend):
                 key = key.strip().upper()
                 val = val.strip()
                 info.raw[key] = val
-
                 if key == "STATUS":
                     info.online = val == "ONLINE"
                 elif key == "BCHARGE":
                     try:
                         v = val.replace("%", "").replace("Percent", "").strip()
                         info.battery_charge = float(v)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "LINEV":
                     try:
                         info.input_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "OUTPUTV":
                     try:
                         info.output_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "BATTV":
                     try:
                         info.battery_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "LOADPCT":
                     try:
                         v = val.replace("%", "").replace("Percent", "").strip()
                         info.load_percent = float(v)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "TIMELEFT":
                     try:
                         mins = float(val.split()[0])
                         info.runtime_seconds = mins * 60
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "ITEMP":
                     try:
                         info.temperature = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "MODEL":
                     info.model = val
                 elif key == "SERIALNO":
                     info.serial = val
-
             if not info.model:
                 info.model = "APC Back-UPS BK650M2-CH"
-
             return info
-
         except Exception as e:
             log.debug(f"apcaccess 失败: {e}")
             return None
@@ -431,25 +641,22 @@ class NutBackend(UpsBackend):
                 if line.strip():
                     return line.strip()
             return None
-        except:
+        except Exception:
             return None
 
     def query(self) -> Optional[UPSInfo]:
         ups_name = self._get_first_ups()
         if not ups_name:
             return None
-
         try:
             result = subprocess.run(
                 ["upsc", ups_name], capture_output=True, text=True, timeout=10
             )
             if result.returncode != 0:
                 return None
-
             info = UPSInfo()
             info.model = "APC Back-UPS BK650M2-CH"
             info.raw = {}
-
             for line in result.stdout.split("\n"):
                 line = line.strip()
                 if ":" not in line:
@@ -458,51 +665,48 @@ class NutBackend(UpsBackend):
                 key = key.strip().lower()
                 val = val.strip()
                 info.raw[key] = val
-
                 if key == "ups.status":
                     info.online = val.strip().startswith("OL")
                 elif key == "battery.charge":
                     try:
                         info.battery_charge = float(val)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "input.voltage":
                     try:
                         info.input_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "output.voltage":
                     try:
                         info.output_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "battery.voltage":
                     try:
                         info.battery_voltage = float(val.split()[0])
-                    except:
+                    except (ValueError, IndexError):
                         pass
                 elif key == "ups.load":
                     try:
                         info.load_percent = float(val)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "battery.runtime":
                     try:
                         info.runtime_seconds = float(val)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "ups.temperature":
                     try:
                         info.temperature = float(val)
-                    except:
+                    except ValueError:
                         pass
                 elif key == "device.model":
                     info.model = val
                 elif key == "ups.serial":
                     info.serial = val
-
             return info
-
         except Exception as e:
             log.debug(f"upsc 失败: {e}")
             return None
@@ -511,8 +715,100 @@ class NutBackend(UpsBackend):
     def name(self) -> str:
         return "nut"
 
+
 # ============================================================
-#  UPS 控制器
+#  RemoteShutdown — 远程 SSH 关机
+# ============================================================
+
+class RemoteShutdown:
+    """通过 SSH 远程关闭主机"""
+
+    SSH_BASE = [
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "ConnectTimeout=10",
+        "-o", "UserKnownHostsFile=/dev/null",
+    ]
+
+    @classmethod
+    def _ssh_cmd(cls, host_info: dict, shutdown_cmd: str) -> list:
+        """构造 SSH 命令"""
+        key_path = os.path.expanduser(host_info.get("ssh_key", "~/.ssh/id_rsa"))
+        cmd = [
+            "ssh", "-i", key_path,
+            "-p", str(host_info.get("port", 22)),
+        ] + cls.SSH_BASE + [
+            f"{host_info['user']}@{host_info['host']}",
+            shutdown_cmd,
+        ]
+        return cmd
+
+    @classmethod
+    def _shutdown_one(cls, host_info: dict) -> Tuple[str, bool, str]:
+        """关闭一台远程主机，返回 (name, success, detail)"""
+        name = host_info["name"]
+        shutdown_cmd = RemoteHostsManager.get_shutdown_cmd(host_info)
+        cmd = cls._ssh_cmd(host_info, shutdown_cmd)
+        timeout = UpsConfig.load().get("remote_shutdown_timeout", 30)
+
+        try:
+            log.info(f"  🔌 发送关机指令 → {name}: {shutdown_cmd}")
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout
+            )
+            if result.returncode == 0:
+                log.info(f"  ✅ {name} 关机指令已发送")
+                return (name, True, "OK")
+            else:
+                err = result.stderr.strip() or result.stdout.strip() or "未知错误"
+                log.warning(f"  ⚠ {name} 关机指令返回非零: {err}")
+                return (name, False, err[:200])
+        except subprocess.TimeoutExpired:
+            log.warning(f"  ⚠ {name} 关机指令超时 ({timeout}s)")
+            return (name, False, f"超时 ({timeout}s)")
+        except FileNotFoundError:
+            log.error(f"  ❌ SSH 命令未找到，请安装 openssh-client")
+            return (name, False, "SSH 未安装")
+        except Exception as e:
+            log.error(f"  ❌ {name} 关机失败: {e}")
+            return (name, False, str(e)[:200])
+
+    @classmethod
+    def shutdown_all(cls) -> List[Tuple[str, bool, str]]:
+        """并行关闭所有启用的远程主机"""
+        hosts = RemoteHostsManager.get_enabled()
+        if not hosts:
+            log.info("没有需要关闭的远程主机")
+            return []
+
+        log.info(f"═══ 开始关闭远程主机 ({len(hosts)} 台) ═══")
+        results = []
+
+        with ThreadPoolExecutor(max_workers=len(hosts)) as executor:
+            futures = {executor.submit(cls._shutdown_one, h): h for h in hosts}
+            for future in as_completed(futures):
+                try:
+                    results.append(future.result())
+                except Exception as e:
+                    h = futures[future]
+                    results.append((h["name"], False, str(e)[:200]))
+
+        # 汇总
+        success = sum(1 for r in results if r[1])
+        fail = len(results) - success
+        log.info(f"远程主机关机汇总: ✅ {success} 成功, ❌ {fail} 失败")
+        for name, ok, detail in results:
+            icon = "✅" if ok else "❌"
+            log.info(f"  {icon} {name}: {detail}")
+            HistoryManager.add(
+                "REMOTE_SHUTDOWN" if ok else "REMOTE_SHUTDOWN_FAIL",
+                f"远程主机 {name}: {'成功' if ok else '失败: ' + detail}",
+            )
+
+        return results
+
+
+# ============================================================
+#  UpsController — 控制器
 # ============================================================
 
 class UpsController:
@@ -534,16 +830,13 @@ class UpsController:
         user_choice = self.config.get("backend", "auto")
 
         if user_choice != "auto" and user_choice in backend_map:
-            # 用户指定后端
             bk = backend_map[user_choice]()
             if bk.detect():
                 self._active_backend = bk
                 log.info(f"使用指定后端: {bk.name}")
                 return
-            else:
-                log.warning(f"指定后端 {user_choice} 不可用，尝试自动检测")
+            log.warning(f"指定后端 {user_choice} 不可用，尝试自动检测")
 
-        # 自动检测 — apcaccess > upower > nut
         for backend_cls in [ApcaccessBackend, UpowerBackend, NutBackend]:
             bk = backend_cls()
             if bk.detect():
@@ -566,6 +859,10 @@ class UpsController:
             return None
         return self._active_backend.query()
 
+    # ----------------------------------------------------------
+    #  监控循环
+    # ----------------------------------------------------------
+
     def monitor(self):
         """持续监控 UPS，电池供电超时后自动关机"""
         poll = self.config.get("poll_interval", 5)
@@ -577,6 +874,7 @@ class UpsController:
         prev_online = True
         first = True
         vms_shutdown_triggered = False
+        remote_shutdown_triggered = False
 
         print("╔══════════════════════════════════════════╗")
         print("║     UPS 监控程序已启动                    ║")
@@ -585,12 +883,15 @@ class UpsController:
         print(f"  轮询间隔: {poll}s  关机延迟: {delay}s  低电量阈值: {low_bat}%")
         if self.config.get("shutdown_vms", True):
             print(f"  VM 关机: 提前 {vm_lead}s 关闭虚拟机")
+        remote_count = len(RemoteHostsManager.get_enabled())
+        if remote_count > 0:
+            print(f"  远程主机: {remote_count} 台（SSH 关机）")
         print(f"  按 Ctrl+C 停止监控")
         print()
 
         def handle_signal(sig, frame):
             print()
-            add_event("STOP", "用户停止监控")
+            HistoryManager.add("STOP", "用户停止监控")
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, handle_signal)
@@ -611,17 +912,18 @@ class UpsController:
 
             # 状态变化检测
             if prev_online and not now_online:
-                add_event("POWER_LOST", "⚠ 市电中断，切换到电池供电!", info.to_dict())
+                HistoryManager.add("POWER_LOST", "⚠ 市电中断，切换到电池供电!", info.to_dict())
                 log.warning("⚠ 市电中断！UPS 切换到电池供电")
-                push_notify("停电", f"⚠ 市电中断！UPS 切换电池供电，{delay}s 后关机。电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%")
+                Notifier.send("停电", f"⚠ 市电中断！UPS 切换电池供电，{delay}s 后关机。电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%")
             elif not prev_online and now_online:
-                add_event("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
+                HistoryManager.add("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
                 log.info("✅ 市电已恢复")
-                push_notify("来电", "✅ 市电已恢复，系统正常运行")
+                Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
 
             if now_online:
                 battery_seconds = 0
                 vms_shutdown_triggered = False
+                remote_shutdown_triggered = False
                 print(f"\r{' ' * 60}\r", end="", flush=True)
                 print(f"\r🟢 市电正常 | 电量: {info.battery_charge:.0f}% | "
                       f"负载: {info.load_percent:.0f}% | "
@@ -634,9 +936,9 @@ class UpsController:
                 # 低电量检查
                 if info.battery_charge <= low_bat:
                     log.warning(f"⚠ 电池电量过低 ({info.battery_charge:.0f}%)，准备关机！")
-                    add_event("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，触发关机", info.to_dict())
-                    push_notify("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，立即关机！")
-                    self._shutdown(info)
+                    HistoryManager.add("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，触发关机", info.to_dict())
+                    Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，立即关机！")
+                    self._do_shutdown(info)
                     return
 
                 print(f"\r🔴 电池供电 | 电量: {info.battery_charge:.0f}% | "
@@ -647,28 +949,76 @@ class UpsController:
                 # 提前关闭虚拟机
                 if (self.config.get("shutdown_vms", True)
                         and not vms_shutdown_triggered
-                        and battery_seconds >= delay - vm_lead):
+                        and battery_seconds >= max(0, delay - vm_lead)):
                     log.warning(f"═══ 电池供电已达 {battery_seconds}s，提前关闭虚拟机！═══")
-                    add_event("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
-                    push_notify("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
+                    HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
+                    Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
                     self._shutdown_vms()
                     vms_shutdown_triggered = True
 
+                # 提前关闭远程主机
+                if (not remote_shutdown_triggered
+                        and vms_shutdown_triggered):
+                    remote_hosts = RemoteHostsManager.get_enabled()
+                    if remote_hosts:
+                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
+                        Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
+                        RemoteShutdown.shutdown_all()
+                    remote_shutdown_triggered = True
+
                 if battery_seconds >= delay:
                     log.error(f"═══ 电池供电已达 {delay}s，执行关机！═══")
-                    add_event("SHUTDOWN", f"电池供电超时 {delay}s，执行关机", info.to_dict())
-                    push_notify("主机关机", f"🔻 电池供电已达 {delay}s，准备关闭宿主机...")
-                    self._shutdown(info)
+                    HistoryManager.add("SHUTDOWN", f"电池供电超时 {delay}s，执行关机", info.to_dict())
+                    Notifier.send("主机关机", f"🔻 电池供电已达 {delay}s，准备关闭宿主机...")
+                    self._do_shutdown(info)
                     return
 
             prev_online = now_online
             time.sleep(poll)
 
+    # ----------------------------------------------------------
+    #  关机流程
+    # ----------------------------------------------------------
+
+    def _do_shutdown(self, info: UPSInfo):
+        """完整关机流程：VM → 远程主机 → 宿主机"""
+        # 1. 关闭本地虚拟机
+        if self.config.get("shutdown_vms", True):
+            self._shutdown_vms()
+
+        # 2. 关闭远程主机
+        remote_hosts = RemoteHostsManager.get_enabled()
+        if remote_hosts:
+            log.info(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
+            RemoteShutdown.shutdown_all()
+
+        # 3. 通知所有用户
+        try:
+            subprocess.run(
+                ["wall", "⚠ 系统即将关机（UPS 电池供电超时/低电量）"],
+                capture_output=True, timeout=5
+            )
+        except Exception:
+            pass
+
+        log.info("等待 10 秒后关机...")
+        time.sleep(10)
+
+        cmd = self.config.get("shutdown_cmd", "/sbin/shutdown -h now")
+        log.info(f"执行关机命令: {cmd}")
+        try:
+            subprocess.run(cmd.split(), timeout=30)
+        except Exception as e:
+            log.error(f"关机命令执行失败: {e}")
+
+    # ----------------------------------------------------------
+    #  VM 关机
+    # ----------------------------------------------------------
+
     def _shutdown_vms(self):
         """关闭所有运行中的虚拟机"""
         vm_names = self.config.get("vm_names", [])
         if not vm_names:
-            # 自动检测所有运行中的虚拟机
             try:
                 result = subprocess.run(
                     ["virsh", "-c", "qemu:///system", "list", "--state-running", "--name"],
@@ -694,7 +1044,6 @@ class UpsController:
             except Exception as e:
                 log.error(f"  关闭 {name} 失败: {e}")
 
-        # 等待虚拟机完全关闭
         timeout = self.config.get("vm_shutdown_lead", 30)
         log.info(f"等待虚拟机完全关闭（最长 {timeout}s）...")
         deadline = time.time() + timeout
@@ -707,14 +1056,14 @@ class UpsController:
                 still_running = [n.strip() for n in result.stdout.strip().split("\n") if n.strip()]
                 if not still_running:
                     log.info("所有虚拟机已关闭 ✅")
-                    add_event("VMS_SHUTDOWN", f"虚拟机已全部关闭: {', '.join(vm_names)}")
-                    push_notify("VM已关闭", f"✅ 虚拟机已全部关闭: {', '.join(vm_names)}")
+                    HistoryManager.add("VMS_SHUTDOWN", f"虚拟机已全部关闭: {', '.join(vm_names)}")
+                    Notifier.send("VM已关闭", f"✅ 虚拟机已全部关闭: {', '.join(vm_names)}")
                     return
                 time.sleep(2)
-            except:
+            except Exception:
                 time.sleep(2)
 
-        # 超时，强制关闭剩余的
+        # 超时强制关闭
         try:
             result = subprocess.run(
                 ["virsh", "-c", "qemu:///system", "list", "--state-running", "--name"],
@@ -724,34 +1073,14 @@ class UpsController:
             for name in still_running:
                 log.warning(f"  {name} 未正常关闭，强制断电...")
                 subprocess.run(["virsh", "-c", "qemu:///system", "destroy", name], capture_output=True, timeout=10)
-            add_event("VMS_FORCE_SHUTDOWN", f"强制关闭虚拟机: {', '.join(still_running)}")
-            push_notify("强制关VM", f"⚠ 超时未正常关闭，强制断电: {', '.join(still_running)}")
-        except:
+            HistoryManager.add("VMS_FORCE_SHUTDOWN", f"强制关闭虚拟机: {', '.join(still_running)}")
+            Notifier.send("强制关VM", f"⚠ 超时未正常关闭，强制断电: {', '.join(still_running)}")
+        except Exception:
             pass
 
-    def _shutdown(self, info: UPSInfo):
-        """执行关机"""
-        # 先关闭虚拟机
-        if self.config.get("shutdown_vms", True):
-            self._shutdown_vms()
-
-        try:
-            subprocess.run(
-                ["wall", "⚠ 系统即将关机（UPS 电池供电超时/低电量）"],
-                capture_output=True, timeout=5
-            )
-        except:
-            pass
-
-        log.info("等待 10 秒后关机...")
-        time.sleep(10)
-
-        cmd = self.config.get("shutdown_cmd", "/sbin/shutdown -h now")
-        log.info(f"执行关机命令: {cmd}")
-        try:
-            subprocess.run(cmd.split(), timeout=30)
-        except Exception as e:
-            log.error(f"关机命令执行失败: {e}")
+    # ----------------------------------------------------------
+    #  仪表盘
+    # ----------------------------------------------------------
 
     def dashboard(self):
         """实时仪表盘（每 2 秒刷新）"""
@@ -764,7 +1093,6 @@ class UpsController:
                 print("╚══════════════════════════════════════════╝")
                 print(f"  后端: {self.backend_name}")
                 print(f"  时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
                 if info is None:
                     print("\n  ⚠ 无法获取 UPS 数据 — 请检查连接")
                 else:
@@ -772,37 +1100,28 @@ class UpsController:
                     print(f"  状态:     {'🟢 市电正常' if info.online else '🔴 电池供电'}")
                     print(f"  型号:     {info.model}")
                     print(f"  序列号:   {info.serial or 'N/A'}")
-
-                    # 电池电量条
                     bar_len = 40
                     filled = int(info.battery_charge / 100 * bar_len)
                     bar = "█" * filled + "░" * (bar_len - filled)
                     print(f"  电池:     [{bar}] {info.battery_charge:.0f}%")
-
                     if info.runtime_seconds > 0:
                         m, s = divmod(int(info.runtime_seconds), 60)
                         h, m = divmod(m, 60)
                         rt = f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
                         print(f"  续航:     {rt}")
-
-                    # 电压（输入/输出/电池）
                     print(f"  输入电压: {info.input_voltage:.1f}V")
                     print(f"  输出电压: {info.output_voltage:.1f}V")
                     print(f"  电池电压: {info.battery_voltage:.1f}V")
-
-                    # 负载条
                     load_filled = int(info.load_percent / 100 * bar_len)
                     load_bar = "█" * load_filled + "░" * (bar_len - load_filled)
                     print(f"  负载:     [{load_bar}] {info.load_percent:.1f}%")
-
                     if info.temperature > 0:
-                        temp_str = f"{info.temperature:.0f}°C"
-                        print(f"  温度:     {temp_str}")
-
+                        print(f"  温度:     {info.temperature:.0f}°C")
                 print(f"\n  刷新间隔: 2s  | 按 Ctrl+C 退出")
                 time.sleep(2)
         except KeyboardInterrupt:
             print("\n  仪表盘已退出")
+
 
 # ============================================================
 #  systemd 服务安装
@@ -811,7 +1130,6 @@ class UpsController:
 def install_service():
     """安装 systemd 监控服务"""
     script_path = os.path.abspath(__file__)
-
     service_content = f"""[Unit]
 Description=APC UPS Control Service (BK650M2-CH)
 
@@ -824,101 +1142,28 @@ RestartSec=10
 [Install]
 WantedBy=default.target
 """
-
-    service_path = Path.home() / ".config/systemd/user/ups-control.service"
+    service_path = HOME / ".config/systemd/user/ups-control.service"
     service_path.parent.mkdir(parents=True, exist_ok=True)
     service_path.write_text(service_content)
-
     print(f"✅ 用户级 systemd 服务已创建: {service_path}")
     print()
     print("启动服务:")
-    print(f"  systemctl --user daemon-reload")
-    print(f"  systemctl --user enable ups-control.service")
-    print(f"  systemctl --user start ups-control.service")
+    print("  systemctl --user daemon-reload")
+    print("  systemctl --user enable ups-control.service")
+    print("  systemctl --user start ups-control.service")
     print()
     print("查看状态:")
-    print(f"  systemctl --user status ups-control.service")
+    print("  systemctl --user status ups-control.service")
     print()
     print("查看日志:")
-    print(f"  journalctl --user -u ups-control.service -f")
+    print("  journalctl --user -u ups-control.service -f")
+
 
 # ============================================================
-#  CLI 入口
+#  Web 状态页
 # ============================================================
 
-def cmd_status(controller: UpsController):
-    """显示 UPS 状态"""
-    info = controller.query()
-
-    print("╔══════════════════════════════════════════╗")
-    print("║     APC Back-UPS BK650M2-CH 状态          ║")
-    print("╚══════════════════════════════════════════╝")
-    print(f"  后端: {controller.backend_name}")
-    print()
-
-    if info is None:
-        print("  ⚠ 无法获取 UPS 数据")
-        print()
-        print("  可能的原因:")
-        print("  1. UPS 未通过 USB 连接到本机")
-        print("  2. 需要安装 apcupsd: sudo apt install apcupsd")
-        print("  3. 检查 USB 连接: lsusb | grep -i ups")
-        return
-
-    print(info)
-
-    # JSON 输出（方便脚本解析）
-    if "-j" in sys.argv or "--json" in sys.argv:
-        print()
-        print("--- JSON ---")
-        print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
-
-
-def cmd_monitor(controller: UpsController):
-    """启动持续监控"""
-    if not controller.available:
-        log.error("UPS 后端不可用，无法启动监控")
-        sys.exit(1)
-    controller.monitor()
-
-
-def cmd_dashboard(controller: UpsController):
-    """启动实时仪表盘"""
-    controller.dashboard()
-
-
-def cmd_history(controller: UpsController):
-    """显示历史事件"""
-    limit = 20
-    for i, arg in enumerate(sys.argv):
-        if arg in ("-n", "--limit") and i + 1 < len(sys.argv):
-            try:
-                limit = int(sys.argv[i + 1])
-            except:
-                pass
-    show_history(limit)
-
-
-def cmd_test_notify(controller: UpsController):
-    """测试通知功能"""
-    cfg = load_config()
-    if cfg["notify"]["enabled"]:
-        webhook = cfg["notify"].get("webhook_url", "")
-        if webhook:
-            import urllib.request
-            try:
-                data = json.dumps({"text": "🧪 UPS 控制程序测试通知"}).encode()
-                req = urllib.request.Request(webhook, data=data, 
-                    headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=10)
-                log.info("Webhook 通知测试成功")
-            except Exception as e:
-                log.error(f"Webhook 通知测试失败: {e}")
-    else:
-        log.info("通知功能未启用，请在配置中启用")
-
-
-def cmd_web(controller: UpsController):
+def serve_web(controller: UpsController):
     """启动简易 Web 状态页"""
     port = 8080
     for i, arg in enumerate(sys.argv):
@@ -1043,44 +1288,147 @@ setInterval(fetchStatus, 3000);
         log.error(f"端口 {port} 绑定失败: {e}")
 
 
+# ============================================================
+#  CLI 命令
+# ============================================================
+
+def cmd_status(controller: UpsController):
+    """显示 UPS 状态"""
+    info = controller.query()
+    print("╔══════════════════════════════════════════╗")
+    print("║     APC Back-UPS BK650M2-CH 状态          ║")
+    print("╚══════════════════════════════════════════╝")
+    print(f"  后端: {controller.backend_name}")
+    print()
+    if info is None:
+        print("  ⚠ 无法获取 UPS 数据")
+        print()
+        print("  可能的原因:")
+        print("  1. UPS 未通过 USB 连接到本机")
+        print("  2. 需要安装 apcupsd: sudo apt install apcupsd")
+        print("  3. 检查 USB 连接: lsusb | grep -i ups")
+        return
+    print(info)
+    if "-j" in sys.argv or "--json" in sys.argv:
+        print()
+        print("--- JSON ---")
+        print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
+
+
+def cmd_monitor(controller: UpsController):
+    """启动持续监控"""
+    if not controller.available:
+        log.error("UPS 后端不可用，无法启动监控")
+        sys.exit(1)
+    controller.monitor()
+
+
+def cmd_dashboard(controller: UpsController):
+    """启动实时仪表盘"""
+    controller.dashboard()
+
+
+def cmd_history(controller: UpsController):
+    """显示历史事件"""
+    limit = 20
+    for i, arg in enumerate(sys.argv):
+        if arg in ("-n", "--limit") and i + 1 < len(sys.argv):
+            try:
+                limit = int(sys.argv[i + 1])
+            except ValueError:
+                pass
+    HistoryManager.show(limit)
+
+
+def cmd_test_notify(controller: UpsController):
+    """测试通知功能"""
+    cfg = UpsConfig.load()
+    if cfg["notify"]["enabled"]:
+        webhook = cfg["notify"].get("webhook_url", "")
+        if webhook:
+            import urllib.request
+            try:
+                data = json.dumps({"text": "🧪 UPS 控制程序测试通知"}).encode()
+                req = urllib.request.Request(webhook, data=data,
+                    headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=10)
+                log.info("Webhook 通知测试成功")
+            except Exception as e:
+                log.error(f"Webhook 通知测试失败: {e}")
+    else:
+        log.info("通知功能未启用，请在配置中启用")
+
+
+def cmd_remote_hosts(args: List[str]):
+    """远程主机管理"""
+    if not args:
+        RemoteHostsManager.list_hosts()
+        return
+
+    subcmd = args[0]
+    if subcmd == "list":
+        RemoteHostsManager.list_hosts()
+    elif subcmd == "add":
+        RemoteHostsManager.add_interactive()
+    elif subcmd == "remove":
+        if len(args) < 2:
+            print("用法: python3 ups_control.py remote-hosts remove <名称|序号>")
+            return
+        RemoteHostsManager.remove(args[1])
+    else:
+        print(f"未知子命令: {subcmd}")
+        print("可用命令: list, add, remove")
+
+
+# ============================================================
+#  主入口
+# ============================================================
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
 
-    # 设置日志级别
-    cfg = load_config()
+    cfg = UpsConfig.load()
     if cfg.get("verbose"):
         log.setLevel(logging.DEBUG)
 
-    # 尝试写入日志文件
     try:
         fh = logging.FileHandler(str(LOG_FILE))
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         log.addHandler(fh)
-    except:
+    except Exception:
         pass
 
     command = sys.argv[1]
+
+    if command == "remote-hosts":
+        cmd_remote_hosts(sys.argv[2:])
+        return
+
+    if command == "config":
+        UpsConfig.show()
+        return
+
     controller = UpsController(cfg)
 
-    commands = {
-        "status":    cmd_status,
-        "monitor":   cmd_monitor,
+    handlers = {
+        "status": cmd_status,
+        "monitor": cmd_monitor,
         "dashboard": cmd_dashboard,
-        "history":   cmd_history,
-        "config":    lambda c: show_config(),
-        "web":       cmd_web,
-        "install":   lambda c: install_service(),
+        "history": cmd_history,
+        "web": serve_web,
+        "install": lambda c: install_service(),
         "test-notify": cmd_test_notify,
     }
 
-    if command in commands:
-        commands[command](controller)
+    if command in handlers:
+        handlers[command](controller)
     else:
         print(f"未知命令: {command}")
         print()
         print(__doc__)
+
 
 if __name__ == "__main__":
     main()
