@@ -1301,12 +1301,16 @@ def install_service():
     service_content = f"""[Unit]
 Description=APC UPS Control Service (BK650M2-CH)
 After=network.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 {script_path} monitor
 Restart=always
 RestartSec=10
+TimeoutStopSec=120
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target
