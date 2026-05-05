@@ -38,6 +38,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # ============================================================
 
 HOME = Path.home()
+# systemd 服务以 root 运行，Path.home()=/root 没有用户配置，
+# 需要找到实际用户的 HOME 目录
+if os.geteuid() == 0 and not (HOME / ".ups_control.json").exists():
+    for p in sorted(Path("/home").iterdir()):
+        if p.is_dir() and (p / ".ups_control.json").exists():
+            HOME = p
+            break
+
 CONFIG_FILE = HOME / ".ups_control.json"
 HISTORY_FILE = HOME / ".ups_history.json"
 REMOTE_HOSTS_FILE = HOME / ".ups_remote_hosts.json"
