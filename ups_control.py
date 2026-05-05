@@ -1236,8 +1236,10 @@ class UpsController:
     # ----------------------------------------------------------
 
     def _start_vms(self):
-        """恢复供电后自动启动 vm_auto_start_names 中配置的虚拟机"""
+        """恢复供电后自动启动虚拟机（优先 vm_auto_start_names，否则回退 vm_names）"""
         vm_names = self.config.get("vm_auto_start_names", [])
+        if not vm_names:
+            vm_names = self.config.get("vm_names", [])
         if not vm_names:
             return
 
