@@ -92,6 +92,7 @@ REMOTE_HOST_SCHEMA = {
     "type": "系统类型: windows / synology / linux",
     "enabled": True,
     "shutdown_cmd": "自定义关机命令（可选，为空则按 type 自动选择）",
+    "shutdown_delay": 0,
 }
 
 
@@ -133,13 +134,14 @@ class UpsConfig:
     def show(cls):
         cfg = cls.load()
         hosts = RemoteHostsManager.load()
+        host_delay_after_remote = RemoteHostsManager.get_host_shutdown_delay()
         print("╔═══════════════════════════════════════╗")
         print("║         UPS 控制程序 — 配置           ║")
         print("╚═══════════════════════════════════════╝")
         for k, v in cfg.items():
             if k == "notify":
                 if v.get("enabled"):
-                    print(f"  notify:  webhook={v.get('webhook_url','')}, email={v.get('email','')}")
+                    print(f"  notify:  webhook={v.get('webhook_url','')}, smtp={v.get('smtp_host','')}:{v.get('smtp_port','')}")
                 else:
                     print("  notify:  通知功能未启用")
             else:
@@ -148,6 +150,7 @@ class UpsConfig:
         print("╔═══════════════════════════════════════╗")
         print("║         远程主机列表                   ║")
         print("╚═══════════════════════════════════════╝")
+        print(f"  远程关机后宿主机关机等待: {host_delay_after_remote}s")
         if hosts:
             for h in hosts:
                 status = "✅" if h.get("enabled") else "⏸"
@@ -289,24 +292,59 @@ class Notifier:
 # ============================================================
 
 class RemoteHostsManager:
-    """远程主机关机配置管理"""
+    """远程主机关机配置管理
+
+    .ups_remote_hosts.json 格式:
+      {
+        "host_shutdown_delay_after_remote": 120,   // 远程关机后宿主机关机等待秒数
+        "hosts": [{...}, ...]
+      }
+    兼容旧格式（纯列表），自动迁移。
+    """
+
+    DEFAULT_HOST_SHUTDOWN_DELAY = 120
+
+    @classmethod
+    def _load_raw(cls) -> dict:
+        if REMOTE_HOSTS_FILE.exists():
+            try:
+                data = json.loads(REMOTE_HOSTS_FILE.read_text())
+                if isinstance(data, list):
+                    # 旧格式自动迁移
+                    data = {"host_shutdown_delay_after_remote": cls.DEFAULT_HOST_SHUTDOWN_DELAY, "hosts": data}
+                    cls._save_raw(data)
+                return data
+            except Exception as e:
+                log.warning(f"远程主机文件读取失败: {e}")
+        return {"host_shutdown_delay_after_remote": cls.DEFAULT_HOST_SHUTDOWN_DELAY, "hosts": []}
+
+    @classmethod
+    def _save_raw(cls, data: dict):
+        REMOTE_HOSTS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False))
 
     @classmethod
     def load(cls) -> list:
-        if REMOTE_HOSTS_FILE.exists():
-            try:
-                return json.loads(REMOTE_HOSTS_FILE.read_text())
-            except Exception as e:
-                log.warning(f"远程主机文件读取失败: {e}")
-                return []
-        return []
+        return cls._load_raw().get("hosts", [])
 
     @classmethod
     def save(cls, hosts: list):
-        REMOTE_HOSTS_FILE.write_text(
-            json.dumps(hosts, indent=2, ensure_ascii=False)
-        )
+        data = cls._load_raw()
+        data["hosts"] = hosts
+        cls._save_raw(data)
         log.info(f"远程主机配置已保存到 {REMOTE_HOSTS_FILE}")
+
+    @classmethod
+    def get_host_shutdown_delay(cls) -> int:
+        """获取远程关机后宿主机关机等待秒数"""
+        return cls._load_raw().get("host_shutdown_delay_after_remote", cls.DEFAULT_HOST_SHUTDOWN_DELAY)
+
+    @classmethod
+    def set_host_shutdown_delay(cls, seconds: int):
+        """设置远程关机后宿主机关机等待秒数"""
+        data = cls._load_raw()
+        data["host_shutdown_delay_after_remote"] = seconds
+        cls._save_raw(data)
+        log.info(f"宿主机关机等待延时已设为 {seconds}s")
 
     @classmethod
     def add_interactive(cls):
@@ -348,6 +386,9 @@ class RemoteHostsManager:
 
         custom_cmd = input("  自定义关机命令（留空按 type 自动选择）: ").strip() or ""
 
+        delay_str = input("  关机延时秒数（收到指令后等待 N 秒关机，默认 0）: ").strip()
+        shutdown_delay = int(delay_str) if delay_str else 0
+
         entry = {
             "name": name,
             "host": host,
@@ -356,6 +397,7 @@ class RemoteHostsManager:
             "ssh_key": ssh_key,
             "type": host_type,
             "enabled": True,
+            "shutdown_delay": shutdown_delay,
         }
         if custom_cmd:
             entry["shutdown_cmd"] = custom_cmd
@@ -397,9 +439,12 @@ class RemoteHostsManager:
     def list_hosts(cls):
         """列出所有远程主机"""
         hosts = cls.load()
+        delay = cls.get_host_shutdown_delay()
         print("╔══════════════════════════════════════════════════════╗")
         print("║              远程主机列表                           ║")
         print("╚══════════════════════════════════════════════════════╝")
+        print(f"  远程关机后宿主机关机等待: {delay}s")
+        print()
         if not hosts:
             print("  （无远程主机）")
             print()
@@ -411,12 +456,14 @@ class RemoteHostsManager:
             status = "✅ 启用" if h.get("enabled") else "⏸ 禁用"
             typ = h.get("type", "?").ljust(10)
             cmd = h.get("shutdown_cmd", "") or DEFAULT_REMOTE_CMDS.get(h.get("type", ""), "")
+            delay = h.get("shutdown_delay", 0)
             print(f"  [{i}] {h['name']}")
             print(f"      主机:     {h['host']}:{h.get('port',22)}")
             print(f"      用户:     {h['user']}")
             print(f"      类型:     {typ}   {status}")
             print(f"      SSH 密钥: {h.get('ssh_key','')}")
             print(f"      关机命令: {cmd}")
+            print(f"      关机延时: {delay}s（收到指令后等待）")
             print()
 
     @classmethod
@@ -797,8 +844,12 @@ class RemoteShutdown:
         shutdown_cmd = RemoteHostsManager.get_shutdown_cmd(host_info)
         cmd = cls._ssh_cmd(host_info, shutdown_cmd)
         timeout = UpsConfig.load().get("remote_shutdown_timeout", 30)
+        delay = host_info.get("shutdown_delay", 0)
 
         try:
+            if delay > 0:
+                log.info(f"  ⏳ {name} 等待 {delay}s 后关机...")
+                time.sleep(delay)
             log.info(f"  🔌 发送关机指令 → {name}: {shutdown_cmd}")
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=timeout
@@ -917,12 +968,14 @@ class UpsController:
         delay = self.config.get("shutdown_delay", 60)
         low_bat = self.config.get("low_battery_threshold", 20)
         vm_lead = self.config.get("vm_shutdown_lead", 30)
+        host_delay_after_remote = RemoteHostsManager.get_host_shutdown_delay()
 
         battery_seconds = 0
         prev_online = True
         first = True
         vms_shutdown_triggered = False
         remote_shutdown_triggered = False
+        effective_host_delay = delay  # 远程关机后会动态延长
 
         print("╔══════════════════════════════════════════╗")
         print("║     UPS 监控程序已启动                    ║")
@@ -934,6 +987,7 @@ class UpsController:
         remote_count = len(RemoteHostsManager.get_enabled())
         if remote_count > 0:
             print(f"  远程主机: {remote_count} 台（SSH 关机）")
+            print(f"  远程关机后宿主机关机等待: {host_delay_after_remote}s")
         print(f"  按 Ctrl+C 停止监控")
         print()
 
@@ -972,13 +1026,14 @@ class UpsController:
                 battery_seconds = 0
                 vms_shutdown_triggered = False
                 remote_shutdown_triggered = False
+                effective_host_delay = delay
                 print(f"\r{' ' * 60}\r", end="", flush=True)
                 print(f"\r🟢 市电正常 | 电量: {info.battery_charge:.0f}% | "
                       f"负载: {info.load_percent:.0f}% | "
                       f"输入: {info.input_voltage:.1f}V", end="", flush=True)
             else:
                 battery_seconds += poll
-                remaining = max(0, delay - battery_seconds)
+                remaining = max(0, effective_host_delay - battery_seconds)
                 print(f"\r{' ' * 60}\r", end="", flush=True)
 
                 # 低电量检查
@@ -1009,15 +1064,19 @@ class UpsController:
                 if not remote_shutdown_triggered and remote_lead:
                     remote_hosts = RemoteHostsManager.get_enabled()
                     if remote_hosts:
-                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
+                        max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
+                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
                         Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
                         RemoteShutdown.shutdown_all()
+                        # 宿主机关机 = 当前时间 + 最长 per-host 延时 + 全局等待
+                        effective_host_delay = max(effective_host_delay, battery_seconds + max_remote_delay + host_delay_after_remote)
+                        log.info(f"宿主机关机延时已调整为 {effective_host_delay}s（per-host +{max_remote_delay}s, 全局 +{host_delay_after_remote}s）")
                     remote_shutdown_triggered = True
 
-                if battery_seconds >= delay:
-                    log.error(f"═══ 电池供电已达 {delay}s，执行关机！═══")
-                    HistoryManager.add("SHUTDOWN", f"电池供电超时 {delay}s，执行关机", info.to_dict())
-                    Notifier.send("主机关机", f"🔻 电池供电已达 {delay}s，准备关闭宿主机...")
+                if battery_seconds >= effective_host_delay:
+                    log.error(f"═══ 电池供电已达 {effective_host_delay}s，执行关机！═══")
+                    HistoryManager.add("SHUTDOWN", f"电池供电超时 {effective_host_delay}s，执行关机", info.to_dict())
+                    Notifier.send("主机关机", f"🔻 电池供电已达 {effective_host_delay}s，准备关闭宿主机...")
                     self._do_shutdown(info)
                     return
 
@@ -1452,9 +1511,12 @@ def cmd_remote_hosts(args):
             print("用法: python3 ups_control.py remote-hosts remove <名称|序号>")
             return
         RemoteHostsManager.remove(args.id)
+    elif args.remote_cmd == "set-delay":
+        RemoteHostsManager.set_host_shutdown_delay(args.seconds)
+        print(f"✅ 远程关机后宿主机关机等待: {args.seconds}s")
     else:
         print(f"未知子命令: {args.remote_cmd}")
-        print("可用命令: list, add, remove")
+        print("可用命令: list, add, remove, set-delay")
 
 
 # ============================================================
@@ -1497,6 +1559,8 @@ def main():
     rsub.add_parser("add", help="添加远程主机")
     rp = rsub.add_parser("remove", help="删除远程主机")
     rp.add_argument("id", nargs="?", help="主机名称或序号")
+    rp = rsub.add_parser("set-delay", help="设置远程关机后宿主机关机等待秒数")
+    rp.add_argument("seconds", type=int, help="等待秒数 (默认 120)")
 
     args = parser.parse_args()
 
