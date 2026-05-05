@@ -3,7 +3,7 @@
 # 检测市电变化，输出通知信息供上游使用
 
 STATE_FILE="$HOME/.ups_power_state"
-CMD="python3 /home/xzxy/ups_control.py status --json"
+CMD="python3 /home/xzxy/git/ups_control/ups_control.py status --json"
 
 # 获取当前 UPS 状态
 OUTPUT=$(timeout 10 $CMD 2>/dev/null)
@@ -47,9 +47,10 @@ fi
 
 # 状态变化了！输出通知内容
 if [ "$CURRENT" = "BATTERY" ]; then
-    # 计算续航时间
-    M=$(( RUNTIME / 60 ))
-    S=$(( RUNTIME % 60 ))
+    # 计算续航时间（去掉浮点小数部分）
+    RUNTIME_INT=${RUNTIME%.*}
+    M=$(( RUNTIME_INT / 60 ))
+    S=$(( RUNTIME_INT % 60 ))
     H=$(( M / 60 ))
     M=$(( M % 60 ))
     if [ "$H" -gt 0 ]; then

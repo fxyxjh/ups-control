@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """监控 UPS 通知队列，转发到 Hermes（通过文件触发）"""
-import json, time, os
+import json, time, os, signal, sys
 from pathlib import Path
 
 QUEUE_FILE = Path.home() / ".ups_notify_queue.json"
 SENT_FILE = Path.home() / ".ups_notify_sent.json"
 POLL = 10  # 每10秒检查一次
 
+shutdown_flag = False
+
+def _handle_signal(sig, frame):
+    global shutdown_flag
+    print(f"\n收到信号 {sig}，正在退出...")
+    shutdown_flag = True
+
+signal.signal(signal.SIGTERM, _handle_signal)
+signal.signal(signal.SIGINT, _handle_signal)
+
 last_size = 0
 
-while True:
+while not shutdown_flag:
     try:
         if QUEUE_FILE.exists():
             current_size = QUEUE_FILE.stat().st_size

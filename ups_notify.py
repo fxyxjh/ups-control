@@ -13,8 +13,10 @@ STATE_FILE = Path.home() / ".ups_power_state"
 def get_ups_status():
     """调用 ups_control.py 获取 UPS 状态"""
     try:
+        import os as _os
+        script_dir = _os.path.dirname(_os.path.abspath(__file__))
         result = subprocess.run(
-            ["python3", "/home/xzxy/ups_control.py", "status", "--json"],
+            ["python3", _os.path.join(script_dir, "ups_control.py"), "status", "--json"],
             capture_output=True, text=True, timeout=15
         )
         # 从输出中提取 JSON 部分

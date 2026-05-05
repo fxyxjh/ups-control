@@ -22,9 +22,13 @@ import json
 import time
 import signal
 import logging
+import argparse
 import subprocess
 import shutil
+import smtplib
 from datetime import datetime
+from email.mime.text import MIMEText
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -54,7 +58,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vm_shutdown_lead": 30,
     "vm_names": [],
     "remote_shutdown_timeout": 30,
-    "notify": {"enabled": False, "webhook_url": "", "email": ""},
+    "notify": {
+        "enabled": False,
+        "webhook_url": "",
+        "smtp_host": "",
+        "smtp_port": 587,
+        "smtp_user": "",
+        "smtp_pass": "",
+        "smtp_to": "",
+        "smtp_starttls": True,
+    },
     "history_max": 1000,
     "verbose": False,
 }
@@ -166,8 +179,10 @@ class HistoryManager:
 
     @classmethod
     def save(cls, events: list):
+        cfg = UpsConfig.load()
+        max_items = cfg.get("history_max", cls.MAX_DEFAULT)
         HISTORY_FILE.write_text(
-            json.dumps(events[-cls.MAX_DEFAULT:], indent=2, ensure_ascii=False)
+            json.dumps(events[-max_items:], indent=2, ensure_ascii=False)
         )
 
     @classmethod
@@ -216,6 +231,9 @@ class Notifier:
         except Exception:
             pass
 
+        # 邮件通知
+        cls._send_email(msg_type, message)
+
         # 写入队列文件（带文件锁）
         try:
             import fcntl
@@ -234,6 +252,36 @@ class Notifier:
                 fcntl.flock(f, fcntl.LOCK_UN)
         except Exception as e:
             log.error(f"写入通知队列失败: {e}")
+
+    @classmethod
+    def _send_email(cls, msg_type: str, message: str):
+        """发送邮件通知"""
+        cfg = UpsConfig.load().get("notify", {})
+        if not cfg.get("smtp_host") or not cfg.get("smtp_to"):
+            return
+        try:
+            subject = f"[UPS {msg_type}] {message.split(chr(10))[0] if message else msg_type}"
+            msg = MIMEText(message, "plain", "utf-8")
+            msg["Subject"] = subject
+            msg["From"] = cfg.get("smtp_user", "")
+            msg["To"] = cfg["smtp_to"]
+
+            smtp_host = cfg["smtp_host"]
+            smtp_port = cfg.get("smtp_port", 587)
+            if cfg.get("smtp_starttls", True):
+                server = smtplib.SMTP(smtp_host, smtp_port, timeout=15)
+                server.starttls()
+            else:
+                server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15)
+
+            user = cfg.get("smtp_user", "")
+            passwd = cfg.get("smtp_pass", "")
+            if user and passwd:
+                server.login(user, passwd)
+            server.sendmail(user or cfg["smtp_to"], [cfg["smtp_to"]], msg.as_string())
+            server.quit()
+        except Exception as e:
+            log.error(f"邮件发送失败: {e}")
 
 
 # ============================================================
@@ -956,9 +1004,9 @@ class UpsController:
                     self._shutdown_vms()
                     vms_shutdown_triggered = True
 
-                # 提前关闭远程主机
-                if (not remote_shutdown_triggered
-                        and vms_shutdown_triggered):
+                # 提前关闭远程主机（独立于 VM 关机，使用相同的提前时间）
+                remote_lead = battery_seconds >= max(0, delay - vm_lead)
+                if not remote_shutdown_triggered and remote_lead:
                     remote_hosts = RemoteHostsManager.get_enabled()
                     if remote_hosts:
                         log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
@@ -1006,10 +1054,30 @@ class UpsController:
 
         cmd = self.config.get("shutdown_cmd", "/sbin/shutdown -h now")
         log.info(f"执行关机命令: {cmd}")
-        try:
-            subprocess.run(cmd.split(), timeout=30)
-        except Exception as e:
-            log.error(f"关机命令执行失败: {e}")
+
+        # 尝试主关机命令，失败则尝试备用命令
+        shutdown_ok = False
+        for attempt, shutdown_cmd in enumerate([
+            cmd,
+            "/sbin/shutdown -h now",
+            "/usr/sbin/shutdown -h now",
+            "systemctl poweroff",
+            "poweroff",
+        ]):
+            try:
+                log.info(f"尝试关机 ({attempt + 1}): {shutdown_cmd}")
+                subprocess.run(shutdown_cmd.split(), timeout=30)
+                shutdown_ok = True
+                break
+            except Exception as e:
+                log.error(f"关机命令失败 ({shutdown_cmd}): {e}")
+
+        if not shutdown_ok:
+            log.error("所有关机命令均失败！尝试强制断电...")
+            try:
+                subprocess.run(["systemctl", "poweroff", "-f"], timeout=30)
+            except Exception as e:
+                log.error(f"强制断电也失败: {e}")
 
     # ----------------------------------------------------------
     #  VM 关机
@@ -1128,10 +1196,12 @@ class UpsController:
 # ============================================================
 
 def install_service():
-    """安装 systemd 监控服务"""
+    """安装 systemd 系统级监控服务（需要 root 权限）"""
     script_path = os.path.abspath(__file__)
+
     service_content = f"""[Unit]
 Description=APC UPS Control Service (BK650M2-CH)
+After=network.target
 
 [Service]
 Type=simple
@@ -1140,35 +1210,50 @@ Restart=always
 RestartSec=10
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 """
-    service_path = HOME / ".config/systemd/user/ups-control.service"
-    service_path.parent.mkdir(parents=True, exist_ok=True)
+
+    service_dir = Path("/etc/systemd/system")
+    service_path = service_dir / "ups-control.service"
+
+    if os.geteuid() != 0:
+        print("❌ 安装系统服务需要 root 权限，请使用 sudo 运行")
+        print(f"   sudo python3 {script_path} install")
+        print()
+        print("或者手动创建用户级服务:")
+        user_dir = HOME / ".config/systemd/user"
+        user_dir.mkdir(parents=True, exist_ok=True)
+        user_path = user_dir / "ups-control.service"
+        user_path.write_text(service_content)
+        print(f"   ✅ 已创建用户级服务: {user_path}")
+        print(f"   systemctl --user daemon-reload")
+        print(f"   systemctl --user enable ups-control.service")
+        print(f"   systemctl --user start ups-control.service")
+        print()
+        print(f"   ⚠ 注意: 用户级服务可能无权执行关机命令")
+        return
+
     service_path.write_text(service_content)
-    print(f"✅ 用户级 systemd 服务已创建: {service_path}")
+    print(f"✅ 系统级 systemd 服务已创建: {service_path}")
     print()
-    print("启动服务:")
-    print("  systemctl --user daemon-reload")
-    print("  systemctl --user enable ups-control.service")
-    print("  systemctl --user start ups-control.service")
+    print("启用并启动服务:")
+    print(f"  sudo systemctl daemon-reload")
+    print(f"  sudo systemctl enable ups-control.service")
+    print(f"  sudo systemctl start ups-control.service")
     print()
-    print("查看状态:")
-    print("  systemctl --user status ups-control.service")
-    print()
-    print("查看日志:")
-    print("  journalctl --user -u ups-control.service -f")
+    print("查看状态/日志:")
+    print(f"  sudo systemctl status ups-control.service")
+    print(f"  sudo journalctl -u ups-control.service -f")
 
 
 # ============================================================
 #  Web 状态页
 # ============================================================
 
-def serve_web(controller: UpsController):
+def serve_web(controller: UpsController, args):
     """启动简易 Web 状态页"""
-    port = 8080
-    for i, arg in enumerate(sys.argv):
-        if arg == "-p" and i + 1 < len(sys.argv):
-            port = int(sys.argv[i + 1])
+    port = args.port
+    bind = args.bind
 
     try:
         from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -1273,9 +1358,9 @@ setInterval(fetchStatus, 3000);
                 self.end_headers()
                 self.wfile.write(html.encode())
 
-        server = HTTPServer(("0.0.0.0", port), UpsHandler)
-        log.info(f"Web 状态页启动: http://0.0.0.0:{port}")
-        log.info(f"API 接口: http://localhost:{port}/api/status")
+        server = HTTPServer((bind, port), UpsHandler)
+        log.info(f"Web 状态页启动: http://{bind}:{port}")
+        log.info(f"API 接口: http://{bind}:{port}/api/status")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -1292,7 +1377,7 @@ setInterval(fetchStatus, 3000);
 #  CLI 命令
 # ============================================================
 
-def cmd_status(controller: UpsController):
+def cmd_status(controller: UpsController, args):
     """显示 UPS 状态"""
     info = controller.query()
     print("╔══════════════════════════════════════════╗")
@@ -1309,13 +1394,13 @@ def cmd_status(controller: UpsController):
         print("  3. 检查 USB 连接: lsusb | grep -i ups")
         return
     print(info)
-    if "-j" in sys.argv or "--json" in sys.argv:
+    if args.json:
         print()
         print("--- JSON ---")
         print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
 
 
-def cmd_monitor(controller: UpsController):
+def cmd_monitor(controller: UpsController, args):
     """启动持续监控"""
     if not controller.available:
         log.error("UPS 后端不可用，无法启动监控")
@@ -1323,24 +1408,17 @@ def cmd_monitor(controller: UpsController):
     controller.monitor()
 
 
-def cmd_dashboard(controller: UpsController):
+def cmd_dashboard(controller: UpsController, args):
     """启动实时仪表盘"""
     controller.dashboard()
 
 
-def cmd_history(controller: UpsController):
+def cmd_history(controller: UpsController, args):
     """显示历史事件"""
-    limit = 20
-    for i, arg in enumerate(sys.argv):
-        if arg in ("-n", "--limit") and i + 1 < len(sys.argv):
-            try:
-                limit = int(sys.argv[i + 1])
-            except ValueError:
-                pass
-    HistoryManager.show(limit)
+    HistoryManager.show(args.limit)
 
 
-def cmd_test_notify(controller: UpsController):
+def cmd_test_notify(controller: UpsController, args):
     """测试通知功能"""
     cfg = UpsConfig.load()
     if cfg["notify"]["enabled"]:
@@ -1359,24 +1437,23 @@ def cmd_test_notify(controller: UpsController):
         log.info("通知功能未启用，请在配置中启用")
 
 
-def cmd_remote_hosts(args: List[str]):
+def cmd_remote_hosts(args):
     """远程主机管理"""
-    if not args:
+    if not args.remote_cmd:
         RemoteHostsManager.list_hosts()
         return
 
-    subcmd = args[0]
-    if subcmd == "list":
+    if args.remote_cmd == "list":
         RemoteHostsManager.list_hosts()
-    elif subcmd == "add":
+    elif args.remote_cmd == "add":
         RemoteHostsManager.add_interactive()
-    elif subcmd == "remove":
-        if len(args) < 2:
+    elif args.remote_cmd == "remove":
+        if not args.id:
             print("用法: python3 ups_control.py remote-hosts remove <名称|序号>")
             return
-        RemoteHostsManager.remove(args[1])
+        RemoteHostsManager.remove(args.id)
     else:
-        print(f"未知子命令: {subcmd}")
+        print(f"未知子命令: {args.remote_cmd}")
         print("可用命令: list, add, remove")
 
 
@@ -1385,49 +1462,91 @@ def cmd_remote_hosts(args: List[str]):
 # ============================================================
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
+    parser = argparse.ArgumentParser(
+        description="APC Back-UPS BK650M2-CH 控制程序",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="支持后端: upower / apcaccess / NUT (upsc)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="详细日志输出")
+
+    sub = parser.add_subparsers(dest="command", help="可用命令")
+
+    p = sub.add_parser("status", help="查看 UPS 实时状态")
+    p.add_argument("-j", "--json", action="store_true", help="JSON 格式输出")
+
+    sub.add_parser("monitor", help="持续监控 UPS 状态（停电超时自动关机）")
+
+    sub.add_parser("dashboard", help="实时仪表盘（每 2 秒刷新）")
+
+    p = sub.add_parser("history", help="显示历史事件")
+    p.add_argument("-n", "--limit", type=int, default=20, help="显示条数 (默认 20)")
+
+    sub.add_parser("config", help="查看配置")
+
+    p = sub.add_parser("web", help="启动 Web 状态页和 API")
+    p.add_argument("-p", "--port", type=int, default=8080, help="监听端口 (默认 8080)")
+    p.add_argument("-b", "--bind", default="127.0.0.1", help="绑定地址 (默认 127.0.0.1)")
+
+    sub.add_parser("install", help="安装 systemd 服务（需要 root）")
+
+    sub.add_parser("test-notify", help="测试通知功能")
+
+    p = sub.add_parser("remote-hosts", help="远程主机管理")
+    rsub = p.add_subparsers(dest="remote_cmd", help="子命令")
+    rsub.add_parser("list", help="列出远程主机")
+    rsub.add_parser("add", help="添加远程主机")
+    rp = rsub.add_parser("remove", help="删除远程主机")
+    rp.add_argument("id", nargs="?", help="主机名称或序号")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
         sys.exit(1)
 
     cfg = UpsConfig.load()
-    if cfg.get("verbose"):
+    if args.verbose:
         log.setLevel(logging.DEBUG)
 
+    # 日志文件（带轮转：单文件 10MB，保留 3 个备份）
     try:
-        fh = logging.FileHandler(str(LOG_FILE))
+        fh = RotatingFileHandler(
+            str(LOG_FILE), maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         log.addHandler(fh)
     except Exception:
         pass
 
-    command = sys.argv[1]
-
-    if command == "remote-hosts":
-        cmd_remote_hosts(sys.argv[2:])
-        return
-
-    if command == "config":
+    # 不需要 controller 的命令
+    if args.command == "config":
         UpsConfig.show()
         return
+    if args.command == "remote-hosts":
+        cmd_remote_hosts(args)
+        return
+    if args.command == "install":
+        install_service()
+        return
 
+    # 需要 controller 的命令
     controller = UpsController(cfg)
 
-    handlers = {
-        "status": cmd_status,
-        "monitor": cmd_monitor,
-        "dashboard": cmd_dashboard,
-        "history": cmd_history,
-        "web": serve_web,
-        "install": lambda c: install_service(),
-        "test-notify": cmd_test_notify,
-    }
-
-    if command in handlers:
-        handlers[command](controller)
+    if args.command == "status":
+        cmd_status(controller, args)
+    elif args.command == "monitor":
+        cmd_monitor(controller, args)
+    elif args.command == "dashboard":
+        cmd_dashboard(controller, args)
+    elif args.command == "history":
+        cmd_history(controller, args)
+    elif args.command == "web":
+        serve_web(controller, args)
+    elif args.command == "test-notify":
+        cmd_test_notify(controller, args)
     else:
-        print(f"未知命令: {command}")
-        print()
-        print(__doc__)
+        print(f"未知命令: {args.command}")
+        parser.print_help()
 
 
 if __name__ == "__main__":
