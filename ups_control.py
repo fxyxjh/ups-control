@@ -136,14 +136,13 @@ class UpsConfig:
     def show(cls):
         cfg = cls.load()
         hosts = RemoteHostsManager.load()
-        host_delay_after_remote = RemoteHostsManager.get_host_shutdown_delay()
         print("╔═══════════════════════════════════════╗")
         print("║         UPS 控制程序 — 配置           ║")
         print("╚═══════════════════════════════════════╝")
         for k, v in cfg.items():
             if k == "notify":
                 if v.get("enabled"):
-                    print(f"  notify:  webhook={v.get('webhook_url','')}, smtp={v.get('smtp_host','')}:{v.get('smtp_port','')}")
+                    print(f"  notify:  已启用, webhook={v.get('webhook_url','') or '未配置'}, smtp={v.get('smtp_host','') or '未配置'}:{v.get('smtp_port','')}")
                 else:
                     print("  notify:  通知功能未启用")
             else:
@@ -152,7 +151,6 @@ class UpsConfig:
         print("╔═══════════════════════════════════════╗")
         print("║         远程主机列表                   ║")
         print("╚═══════════════════════════════════════╝")
-        print(f"  远程关机后宿主机关机等待: {host_delay_after_remote}s")
         if hosts:
             for h in hosts:
                 status = "✅" if h.get("enabled") else "⏸"
@@ -226,6 +224,10 @@ class Notifier:
 
     @classmethod
     def send(cls, msg_type: str, message: str):
+        cfg = UpsConfig.load().get("notify", {})
+        if not cfg.get("enabled", False):
+            return
+
         # 桌面弹窗
         try:
             subprocess.run(
@@ -462,12 +464,9 @@ class RemoteHostsManager:
     def list_hosts(cls):
         """列出所有远程主机"""
         hosts = cls.load()
-        delay = cls.get_host_shutdown_delay()
         print("╔══════════════════════════════════════════════════════╗")
         print("║              远程主机列表                           ║")
         print("╚══════════════════════════════════════════════════════╝")
-        print(f"  远程关机后宿主机关机等待: {delay}s")
-        print()
         if not hosts:
             print("  （无远程主机）")
             print()
@@ -479,14 +478,14 @@ class RemoteHostsManager:
             status = "✅ 启用" if h.get("enabled") else "⏸ 禁用"
             typ = h.get("type", "?").ljust(10)
             cmd = h.get("shutdown_cmd", "") or DEFAULT_REMOTE_CMDS.get(h.get("type", ""), "")
-            delay = h.get("shutdown_delay", 0)
+            host_delay = h.get("shutdown_delay", 0)
             print(f"  [{i}] {h['name']}")
             print(f"      主机:     {h['host']}:{h.get('port',22)}")
             print(f"      用户:     {h['user']}")
             print(f"      类型:     {typ}   {status}")
             print(f"      SSH 密钥: {h.get('ssh_key','')}")
             print(f"      关机命令: {cmd}")
-            print(f"      关机延时: {delay}s（收到指令后等待）")
+            print(f"      关机延时: {host_delay}s（收到指令后等待）")
             print()
 
     @classmethod
@@ -1538,20 +1537,15 @@ def cmd_history(controller: UpsController, args):
 def cmd_test_notify(controller: UpsController, args):
     """测试通知功能"""
     cfg = UpsConfig.load()
-    if cfg["notify"]["enabled"]:
-        webhook = cfg["notify"].get("webhook_url", "")
-        if webhook:
-            import urllib.request
-            try:
-                data = json.dumps({"text": "🧪 UPS 控制程序测试通知"}).encode()
-                req = urllib.request.Request(webhook, data=data,
-                    headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=10)
-                log.info("Webhook 通知测试成功")
-            except Exception as e:
-                log.error(f"Webhook 通知测试失败: {e}")
-    else:
-        log.info("通知功能未启用，请在配置中启用")
+    notify_cfg = cfg.get("notify", {})
+
+    if not notify_cfg.get("enabled"):
+        log.info("通知功能未启用，请在配置中启用 notify.enabled")
+        return
+
+    # 直接用 Notifier.send 走完整链路（桌面+邮件+webhook+队列）
+    Notifier.send("测试", "🧪 UPS 控制程序测试通知")
+    log.info("通知测试已完成（桌面弹窗 / 邮件 / Webhook / 队列）")
 
 
 def cmd_remote_hosts(args):
@@ -1569,12 +1563,9 @@ def cmd_remote_hosts(args):
             print("用法: python3 ups_control.py remote-hosts remove <名称|序号>")
             return
         RemoteHostsManager.remove(args.id)
-    elif args.remote_cmd == "set-delay":
-        RemoteHostsManager.set_host_shutdown_delay(args.seconds)
-        print(f"✅ 远程关机后宿主机关机等待: {args.seconds}s")
     else:
         print(f"未知子命令: {args.remote_cmd}")
-        print("可用命令: list, add, remove, set-delay")
+        print("可用命令: list, add, remove")
 
 
 # ============================================================
@@ -1617,8 +1608,6 @@ def main():
     rsub.add_parser("add", help="添加远程主机")
     rp = rsub.add_parser("remove", help="删除远程主机")
     rp.add_argument("id", nargs="?", help="主机名称或序号")
-    rp = rsub.add_parser("set-delay", help="设置远程关机后宿主机关机等待秒数")
-    rp.add_argument("seconds", type=int, help="等待秒数 (默认 120)")
 
     args = parser.parse_args()
 
