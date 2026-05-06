@@ -1076,13 +1076,53 @@ class UpsController:
                 battery_seconds += poll
                 print(f"\r{' ' * 60}\r", end="", flush=True)
 
-                # 低电量 → 宿主机最后关机
+                # ---- 步骤 1: 提前关闭虚拟机 ----
+                if (self.config.get("shutdown_vms", True)
+                        and not vms_shutdown_triggered
+                        and battery_seconds >= max(0, delay - vm_lead)):
+                    log.warning(f"═══ 电池供电已达 {battery_seconds}s，提前关闭虚拟机！═══")
+                    HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
+                    Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
+                    self._shutdown_vms()
+                    vms_shutdown_triggered = True
+
+                # ---- 步骤 2: 提前关闭远程主机 ----
+                remote_lead = battery_seconds >= max(0, delay - vm_lead)
+                if not remote_shutdown_triggered and remote_lead:
+                    remote_hosts = RemoteHostsManager.get_enabled()
+                    if remote_hosts:
+                        max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
+                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
+                        Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
+                        RemoteShutdown.shutdown_all()
+                        log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+                    remote_shutdown_triggered = True
+
+                # ---- 步骤 3: 低电量检查（VM 和远程主机必须已关） ----
                 if info.battery_charge <= low_bat:
-                    log.warning(f"⚠ 电池电量过低 ({info.battery_charge:.0f}%)，准备关机！")
-                    HistoryManager.add("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，触发关机", info.to_dict())
-                    Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，宿主机立即关机！")
-                    self._do_shutdown(info)
-                    return
+                    vm_done = vms_shutdown_triggered or not self.config.get("shutdown_vms", True)
+                    remote_done = remote_shutdown_triggered or len(RemoteHostsManager.get_enabled()) == 0
+
+                    if not vm_done or not remote_done:
+                        # 电量低了但 VM/远程还没关 → 不等计时器，立即触发
+                        if not vm_done:
+                            log.warning(f"低电量 ({info.battery_charge:.0f}%)，立即关闭虚拟机！")
+                            self._shutdown_vms()
+                            vms_shutdown_triggered = True
+                        if not remote_done:
+                            remote_hosts = RemoteHostsManager.get_enabled()
+                            if remote_hosts:
+                                log.warning(f"低电量 ({info.battery_charge:.0f}%)，立即关闭远程主机！")
+                                RemoteShutdown.shutdown_all()
+                            remote_shutdown_triggered = True
+                        # 本轮不关宿主机，等下一轮确认 VM/远程全部关完
+                        log.info(f"已触发关机，等待 VM/远程主机完成后下一轮检查")
+                    else:
+                        log.warning(f"⚠ 电池电量过低 ({info.battery_charge:.0f}%)，VM/远程已关闭，执行宿主机！")
+                        HistoryManager.add("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，VM/远程已关闭，触发关机", info.to_dict())
+                        Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，宿主机立即关机！")
+                        self._do_shutdown(info)
+                        return
 
                 runtime_str = ""
                 if info.runtime_seconds > 0:
@@ -1094,28 +1134,6 @@ class UpsController:
                       f"{runtime_str}"
                       f"负载: {info.load_percent:.0f}% | "
                       f"输入: {info.input_voltage:.1f}V", end="", flush=True)
-
-                # 提前关闭虚拟机
-                if (self.config.get("shutdown_vms", True)
-                        and not vms_shutdown_triggered
-                        and battery_seconds >= max(0, delay - vm_lead)):
-                    log.warning(f"═══ 电池供电已达 {battery_seconds}s，提前关闭虚拟机！═══")
-                    HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
-                    Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
-                    self._shutdown_vms()
-                    vms_shutdown_triggered = True
-
-                # 提前关闭远程主机（独立于 VM 关机，使用相同的提前时间）
-                remote_lead = battery_seconds >= max(0, delay - vm_lead)
-                if not remote_shutdown_triggered and remote_lead:
-                    remote_hosts = RemoteHostsManager.get_enabled()
-                    if remote_hosts:
-                        max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
-                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
-                        Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
-                        RemoteShutdown.shutdown_all()
-                        log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
-                    remote_shutdown_triggered = True
 
             prev_online = now_online
             time.sleep(poll)
