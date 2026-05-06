@@ -61,7 +61,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "poll_interval": 5,
     "shutdown_delay": 60,
     "shutdown_cmd": "/sbin/shutdown -h now",
-    "low_battery_threshold": 40,
+    "low_battery_threshold": 60,
     "shutdown_vms": True,
     "vm_shutdown_lead": 30,
     "vm_names": [],
