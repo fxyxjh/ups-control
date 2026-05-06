@@ -857,7 +857,11 @@ class RemoteShutdown:
     @classmethod
     def _ssh_cmd(cls, host_info: dict, shutdown_cmd: str) -> list:
         """构造 SSH 命令"""
-        key_path = os.path.expanduser(host_info.get("ssh_key", "~/.ssh/id_rsa"))
+        ssh_key = host_info.get("ssh_key", "~/.ssh/id_rsa")
+        if ssh_key.startswith("~/"):
+            key_path = str(HOME / ssh_key[2:])
+        else:
+            key_path = ssh_key
         cmd = [
             "ssh", "-i", key_path,
             "-p", str(host_info.get("port", 22)),
