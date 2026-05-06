@@ -26,6 +26,8 @@ import argparse
 import subprocess
 import shutil
 import smtplib
+import fcntl
+import urllib.request
 from datetime import datetime
 from email.mime.text import MIMEText
 from logging.handlers import RotatingFileHandler
@@ -51,6 +53,7 @@ HISTORY_FILE = HOME / ".ups_history.json"
 REMOTE_HOSTS_FILE = HOME / ".ups_remote_hosts.json"
 LOG_FILE = Path("/var/log/ups-control.log") if os.geteuid() == 0 else HOME / ".ups_control.log"
 NOTIFY_QUEUE = HOME / ".ups_notify_queue.json"
+QEMU_URI = "qemu:///system"
 
 # ============================================================
 #  默认配置
@@ -71,6 +74,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "notify": {
         "enabled": False,
         "webhook_url": "",
+        "webhook_payload_template": '{"msgtype": "text", "text": {"content": "【UPS {msg_type}】\\n{message}"}}',
         "smtp_host": "",
         "smtp_port": 587,
         "smtp_user": "",
@@ -125,18 +129,31 @@ log = logging.getLogger("ups")
 class UpsConfig:
     """UPS 控制程序配置管理"""
 
+    _cache: Optional[dict] = None
+
     @classmethod
     def load(cls) -> dict:
+        if cls._cache is not None:
+            return cls._cache
         if CONFIG_FILE.exists():
             try:
                 data = json.loads(CONFIG_FILE.read_text())
-                return {**DEFAULT_CONFIG, **data}
+                cls._cache = {**DEFAULT_CONFIG, **data}
+                return cls._cache
             except Exception as e:
                 log.warning(f"配置文件读取失败，使用默认配置: {e}")
-        return dict(DEFAULT_CONFIG)
+        cls._cache = dict(DEFAULT_CONFIG)
+        return cls._cache
+
+    @classmethod
+    def reload(cls) -> dict:
+        """强制重新加载配置"""
+        cls._cache = None
+        return cls.load()
 
     @classmethod
     def save(cls, cfg: dict):
+        cls._cache = cfg
         CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
         log.info(f"配置已保存到 {CONFIG_FILE}")
 
@@ -254,7 +271,6 @@ class Notifier:
 
         # 写入队列文件（带文件锁）
         try:
-            import fcntl
             queue = []
             if NOTIFY_QUEUE.exists():
                 queue = json.loads(NOTIFY_QUEUE.read_text() or "[]")
@@ -309,11 +325,20 @@ class Notifier:
         if not webhook_url:
             return
         try:
-            import urllib.request
-            payload = json.dumps({
-                "msgtype": "text",
-                "text": {"content": f"【UPS {msg_type}】\n{message}"},
-            }).encode()
+            template_str = cfg.get("webhook_payload_template",
+                '{"msgtype": "text", "text": {"content": "【UPS {msg_type}】\\n{message}"}}')
+            template = json.loads(template_str)
+
+            def _replace(obj):
+                if isinstance(obj, str):
+                    return obj.replace("{msg_type}", msg_type).replace("{message}", message)
+                if isinstance(obj, dict):
+                    return {k: _replace(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_replace(v) for v in obj]
+                return obj
+
+            payload = json.dumps(_replace(template), ensure_ascii=False).encode()
             req = urllib.request.Request(webhook_url, data=payload,
                 headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10)
@@ -641,7 +666,8 @@ class UpowerBackend(UpsBackend):
                     elif "output" in key:
                         info.output_voltage = v
                     else:
-                        info.battery_voltage = v if info.battery_voltage == 0 else info.battery_voltage
+                        if info.battery_voltage == 0:
+                            info.battery_voltage = v
                 elif "load" in key:
                     try:
                         info.load_percent = float(val.replace("%", "").strip())
@@ -1143,18 +1169,8 @@ class UpsController:
     # ----------------------------------------------------------
 
     def _do_shutdown(self, info: UPSInfo):
-        """完整关机流程：VM → 远程主机 → 宿主机"""
-        # 1. 关闭本地虚拟机
-        if self.config.get("shutdown_vms", True):
-            self._shutdown_vms()
-
-        # 2. 关闭远程主机
-        remote_hosts = RemoteHostsManager.get_enabled()
-        if remote_hosts:
-            log.info(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
-            RemoteShutdown.shutdown_all()
-
-        # 3. 通知所有用户
+        """执行宿主机本机关机（VM 和远程主机已在 monitor 循环中提前关闭）"""
+        # 通知所有登录用户
         try:
             subprocess.run(
                 ["wall", "⚠ 系统即将关机（UPS 电池供电超时/低电量）"],
@@ -1203,7 +1219,7 @@ class UpsController:
         if not vm_names:
             try:
                 result = subprocess.run(
-                    ["virsh", "-c", "qemu:///system", "list", "--state-running", "--name"],
+                    ["virsh", "-c", QEMU_URI, "list", "--state-running", "--name"],
                     capture_output=True, text=True, timeout=10
                 )
                 vm_names = [n.strip() for n in result.stdout.strip().split("\n") if n.strip()]
@@ -1216,47 +1232,65 @@ class UpsController:
             return
 
         log.info(f"开始关闭虚拟机: {', '.join(vm_names)}")
+
+        # 第一轮：对所有 VM 发送一次 shutdown 信号
         for name in vm_names:
             try:
-                log.info(f"  发送关机信号(1/2) → {name}")
-                subprocess.run(["virsh", "-c", "qemu:///system", "shutdown", name], capture_output=True, timeout=10)
-                time.sleep(5)
-                log.info(f"  发送关机信号(2/2) → {name}")
-                subprocess.run(["virsh", "-c", "qemu:///system", "shutdown", name], capture_output=True, timeout=10)
+                log.info(f"  发送关机信号 → {name}")
+                subprocess.run(["virsh", "-c", QEMU_URI, "shutdown", name],
+                               capture_output=True, timeout=10)
             except Exception as e:
                 log.error(f"  关闭 {name} 失败: {e}")
 
+        # 轮询等待，对卡住的 VM 补发 shutdown
         timeout = self.config.get("vm_shutdown_lead", 30)
         log.info(f"等待虚拟机完全关闭（最长 {timeout}s）...")
         deadline = time.time() + timeout
+        retried: set = set()
         while time.time() < deadline:
             try:
                 result = subprocess.run(
-                    ["virsh", "-c", "qemu:///system", "list", "--state-running", "--name"],
+                    ["virsh", "-c", QEMU_URI, "list", "--state-running", "--name"],
                     capture_output=True, text=True, timeout=10
                 )
                 still_running = [n.strip() for n in result.stdout.strip().split("\n") if n.strip()]
-                if not still_running:
-                    log.info("所有虚拟机已关闭 ✅")
-                    HistoryManager.add("VMS_SHUTDOWN", f"虚拟机已全部关闭: {', '.join(vm_names)}")
-                    Notifier.send("VM已关闭", f"✅ 虚拟机已全部关闭: {', '.join(vm_names)}")
-                    return
-                time.sleep(2)
             except Exception:
                 time.sleep(2)
+                continue
 
-        # 超时强制关闭
+            if not still_running:
+                log.info("所有虚拟机已关闭 ✅")
+                HistoryManager.add("VMS_SHUTDOWN", f"虚拟机已全部关闭: {', '.join(vm_names)}")
+                Notifier.send("VM已关闭", f"✅ 虚拟机已全部关闭: {', '.join(vm_names)}")
+                return
+
+            # 对还没关掉的 VM 补发一次 shutdown（仅一次）
+            for name in still_running:
+                if name not in retried:
+                    log.info(f"  补发关机信号 → {name}")
+                    try:
+                        subprocess.run(["virsh", "-c", QEMU_URI, "shutdown", name],
+                                       capture_output=True, timeout=10)
+                    except Exception:
+                        pass
+                    retried.add(name)
+
+            time.sleep(2)
+
+        # 超时强制关闭仍在运行的 VM
         try:
             result = subprocess.run(
-                ["virsh", "-c", "qemu:///system", "list", "--state-running", "--name"],
+                ["virsh", "-c", QEMU_URI, "list", "--state-running", "--name"],
                 capture_output=True, text=True, timeout=10
             )
             still_running = [n.strip() for n in result.stdout.strip().split("\n") if n.strip()]
             for name in still_running:
                 log.warning(f"  {name} 未正常关闭，强制断电...")
-                subprocess.run(["virsh", "-c", "qemu:///system", "destroy", name], capture_output=True, timeout=10)
-            HistoryManager.add("VMS_FORCE_SHUTDOWN", f"强制关闭虚拟机: {', '.join(still_running)}")
-            Notifier.send("强制关VM", f"⚠ 超时未正常关闭，强制断电: {', '.join(still_running)}")
+                subprocess.run(["virsh", "-c", QEMU_URI, "destroy", name],
+                               capture_output=True, timeout=10)
+            if still_running:
+                HistoryManager.add("VMS_FORCE_SHUTDOWN", f"强制关闭虚拟机: {', '.join(still_running)}")
+                Notifier.send("强制关VM", f"⚠ 超时未正常关闭，强制断电: {', '.join(still_running)}")
         except Exception:
             pass
 
@@ -1276,7 +1310,7 @@ class UpsController:
         for name in vm_names:
             try:
                 result = subprocess.run(
-                    ["virsh", "-c", "qemu:///system", "start", name],
+                    ["virsh", "-c", QEMU_URI, "start", name],
                     capture_output=True, text=True, timeout=10
                 )
                 if result.returncode == 0:
