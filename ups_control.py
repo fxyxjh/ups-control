@@ -1498,8 +1498,10 @@ def serve_web(controller: UpsController, args):
          justify-content: center; align-items: center; }
   .card { background: #1e293b; border-radius: 16px; padding: 40px; max-width: 500px; width: 90%;
           box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5); }
+  .card-header { display: flex; justify-content: space-between; align-items: flex-start; }
   h1 { font-size: 1.5rem; margin-bottom: 8px; color: #38bdf8; }
   .subtitle { color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; }
+  .time-display { color: #64748b; font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .status-line { display: flex; justify-content: space-between; padding: 10px 0;
                  border-bottom: 1px solid #334155; }
   .status-line:last-child { border-bottom: none; }
@@ -1518,8 +1520,13 @@ def serve_web(controller: UpsController, args):
 </head>
 <body>
 <div class="card">
-  <h1>🔋 APC UPS 状态</h1>
-  <div class="subtitle">Back-UPS BK650M2-CH</div>
+  <div class="card-header">
+    <div>
+      <h1>🔋 APC UPS 状态</h1>
+      <div class="subtitle">Back-UPS BK650M2-CH</div>
+    </div>
+    <div class="time-display" id="time">--</div>
+  </div>
   <div id="status">
     <div class="loading">正在获取数据...</div>
   </div>
@@ -1558,6 +1565,18 @@ async function fetchStatus() {
   } catch(e) { document.getElementById('status').innerHTML =
     `<div class="error">⚠ 连接失败</div>`; }
 }
+function updateTime() {
+  const now = new Date();
+  document.getElementById('time').textContent =
+    now.getFullYear()+'-'+
+    String(now.getMonth()+1).padStart(2,'0')+'-'+
+    String(now.getDate()).padStart(2,'0')+' '+
+    String(now.getHours()).padStart(2,'0')+':'+
+    String(now.getMinutes()).padStart(2,'0')+':'+
+    String(now.getSeconds()).padStart(2,'0');
+}
+updateTime();
+setInterval(updateTime, 1000);
 fetchStatus();
 setInterval(fetchStatus, 3000);
 </script>
