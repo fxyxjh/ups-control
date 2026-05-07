@@ -67,7 +67,6 @@ Notifier.send() → .ups_notify_queue.json
 | 文件 | 用途 |
 |------|------|
 | `check_queue.py` | Cron 任务：读取 `.ups_notify_queue.json`，通过 `.ups_notify_sent_cron.json` 去重，将新的停电/来电消息写入 `.ups_pending_notify.txt` |
-| `ups_notify.py` | 独立的状态变化检测脚本（供 cron 调用）：读取 UPS 状态，与 `.ups_power_state` 比对，输出结构化变更内容 |
 | `debug_queue.py` | 检查通知队列，显示已发送/待发送/已跳过条目 |
 | `test_delivery.py` | 写入测试消息到 `.ups_test_notify.txt` |
 
@@ -77,7 +76,6 @@ Notifier.send() → .ups_notify_queue.json
 - `.ups_remote_hosts.json` — `{host_shutdown_delay_after_remote, hosts: [...]}`（旧版纯列表格式自动迁移）
 - `.ups_history.json` — 事件日志数组
 - `.ups_notify_queue.json` — 待处理通知
-- `.ups_power_state` — 单个单词：`ONLINE` 或 `BATTERY`
 
 ### 运行时注意事项
 
