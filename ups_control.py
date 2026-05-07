@@ -84,7 +84,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "smtp_starttls": True,
     },
     "history_max": 1000,
-    "verbose": False,
 }
 
 # 默认关机命令（按 type）
