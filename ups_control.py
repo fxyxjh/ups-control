@@ -305,7 +305,8 @@ class Notifier:
             passwd = cfg.get("smtp_pass", "")
             if user and passwd:
                 server.login(user, passwd)
-            server.sendmail(user or cfg["smtp_to"], [cfg["smtp_to"]], msg.as_string())
+            to_addrs = [a.strip() for a in cfg["smtp_to"].split(",") if a.strip()]
+            server.sendmail(user or cfg["smtp_to"], to_addrs, msg.as_string())
         except Exception as e:
             log.error(f"邮件发送失败: {e}")
         finally:
