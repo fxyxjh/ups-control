@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-检查 UPS 通知队列，输出尚未发送的停电/来电通知。
-供 Hermes cron 任务调用，每 1 分钟执行一次。
+检查 UPS 通知队列，写未发送通知到待发送文件。
+Hermes 会话启动时检查该文件并自动发送。
 """
 import json
 from pathlib import Path
@@ -9,37 +9,38 @@ from pathlib import Path
 HOME = Path.home()
 QUEUE_FILE = HOME / ".ups_notify_queue.json"
 SENT_FILE = HOME / ".ups_notify_sent_cron.json"
+PENDING_FILE = HOME / ".ups_pending_notify.txt"
 
-# 只关心的通知类型
 RELEVANT_TYPES = {"停电", "来电"}
 
 queue = json.loads(QUEUE_FILE.read_text() or "[]") if QUEUE_FILE.exists() else []
 sent = json.loads(SENT_FILE.read_text() or "[]") if SENT_FILE.exists() else []
 
-# 清理 sent 中已不在队列的旧记录（避免文件无限膨胀）
 recent_keys = {f"{e['time']}_{e['type']}" for e in queue}
 sent = [s for s in sent if s in recent_keys]
 
-new_lines = []
+new_messages = []
 for entry in queue:
     key = f"{entry['time']}_{entry['type']}"
     if key in sent:
         continue
     etype = entry["type"]
-    # 只发停电和来电
     if etype not in RELEVANT_TYPES:
         sent.append(key)
         continue
     msg = entry["message"]
+    time_str = entry["time"][11:19]
     if etype == "来电":
-        new_lines.append(f"NOTIFY:【小由】✅ 市电已恢复")
+        new_messages.append(f"✅ {time_str} 市电已恢复")
     else:
-        new_lines.append(f"NOTIFY:【小由】⚠️ {msg}")
+        new_messages.append(f"⚠️ {time_str} {msg}")
     sent.append(key)
 
-if new_lines:
-    for line in new_lines:
-        print(line)
+if new_messages:
+    PENDING_FILE.write_text("\n".join(new_messages))
+else:
+    # 如果没有新消息，清空待发送文件
+    if PENDING_FILE.exists():
+        PENDING_FILE.write_text("")
 
-# 保存 sent 状态（即使没有新通知也清理旧记录）
 SENT_FILE.write_text(json.dumps(sent, ensure_ascii=False))
