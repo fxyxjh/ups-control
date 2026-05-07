@@ -34,7 +34,7 @@ python3 ups_control.py test-notify            # 测试通知管道
 
 - **`UpsConfig`** — 单例缓存的 `.ups_control.json` 读写器，合并默认值。
 - **`HistoryManager`** — 追加式 JSON 事件日志，存储在 `.ups_history.json`，条目数受 `history_max` 限制。
-- **`Notifier`** — 通过 `notify-send`（桌面弹窗）、SMTP（邮件）、webhook（微信/钉钉）发送通知，同时写入 `.ups_notify_queue.json` 供 Hermes cron 链路消费。
+- **`Notifier`** — 通过 `notify-send`（桌面弹窗）、SMTP（邮件）、webhook（微信/钉钉）发送通知，同时写入 `.ups_notify_queue.json` 记录事件。
 - **`RemoteHostsManager`** — `.ups_remote_hosts.json` 的 CRUD 管理（远程主机列表，含 SSH 关机配置）。兼容旧版纯列表格式的自动迁移。
 - **`UPSInfo`** — 数据容器，包含标准化 UPS 字段，提供 `.to_dict()` 和格式化显示。
 - **`UpsBackend`** → `UpowerBackend`、`ApcaccessBackend`、`NutBackend` — 三个可插拔后端，分别封装 `upower -i`、`apcaccess status`、`upsc`。各自实现 `detect()` + `query()`。自动检测优先级：apcaccess > upower > nut。
@@ -53,20 +53,14 @@ python3 ups_control.py test-notify            # 测试通知管道
 
 市电恢复后：自动启动 VM（优先使用 `vm_auto_start_names`，为空则回退到 `vm_names`）。
 
-### 通知管道
+### 通知
 
-```
-Notifier.send() → .ups_notify_queue.json
-                      ↓
-      check_queue.py (cron 定时任务) → .ups_pending_notify.txt → Hermes 投递
-```
-
+`Notifier.send()` 在 monitor 循环中检测到状态变化时触发，通过桌面弹窗、SMTP 邮件、webhook 三种渠道发送通知，并将事件写入 `.ups_notify_queue.json` 供 `debug_queue.py` 查看。
 
 ### 辅助脚本
 
 | 文件 | 用途 |
 |------|------|
-| `check_queue.py` | Cron 任务：读取 `.ups_notify_queue.json`，通过 `.ups_notify_sent_cron.json` 去重，将新的停电/来电消息写入 `.ups_pending_notify.txt` |
 | `debug_queue.py` | 检查通知队列，显示已发送/待发送/已跳过条目 |
 
 ### 配置文件（全部在 `$HOME` 下）
