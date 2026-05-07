@@ -68,7 +68,6 @@ Notifier.send() → .ups_notify_queue.json
 |------|------|
 | `check_queue.py` | Cron 任务：读取 `.ups_notify_queue.json`，通过 `.ups_notify_sent_cron.json` 去重，将新的停电/来电消息写入 `.ups_pending_notify.txt` |
 | `debug_queue.py` | 检查通知队列，显示已发送/待发送/已跳过条目 |
-| `test_delivery.py` | 写入测试消息到 `.ups_test_notify.txt` |
 
 ### 配置文件（全部在 `$HOME` 下）
 
