@@ -1183,6 +1183,7 @@ class UpsController:
                 Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
                 if self.config.get("restart_vms_on_ac_restore", True) and vms_shutdown_triggered:
                     self._start_vms()
+                if remote_shutdown_triggered:
                     self._wake_remote_hosts()
 
             if now_online:
