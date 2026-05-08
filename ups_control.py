@@ -6,14 +6,20 @@ APC Back-UPS BK650M2-CH 控制程序
 
 用法:
   python3 ups_control.py status                   查看 UPS 实时状态
-  python3 ups_control.py monitor                  持续监控 UPS 状态
+  python3 ups_control.py status --json              JSON 格式输出状态
+  python3 ups_control.py monitor                  持续监控 + 停电自动关机
   python3 ups_control.py dashboard                实时仪表盘（每 2 秒刷新）
   python3 ups_control.py history                  显示历史事件
-  python3 ups_control.py config                   查看/修改配置
-  python3 ups_control.py install                  创建 systemd 服务
+  python3 ups_control.py config                   查看配置和远程主机
+  python3 ups_control.py config set <键> <值>      修改配置值（支持点分隔嵌套）
+  python3 ups_control.py web                      启动 Web 状态页和 API（端口 8081）
   python3 ups_control.py remote-hosts list        列出远程主机
-  python3 ups_control.py remote-hosts add         添加远程主机
-  python3 ups_control.py remote-hosts remove <id> 删除远程主机
+  python3 ups_control.py remote-hosts add         交互式添加远程主机
+  python3 ups_control.py remote-hosts remove <名称|序号>  删除远程主机
+  python3 ups_control.py remote-hosts enable <名称|序号>  启用远程主机
+  python3 ups_control.py remote-hosts disable <名称|序号>  禁用远程主机
+  python3 ups_control.py install                  安装 systemd 服务（需要 root）
+  python3 ups_control.py test-notify              测试通知管道
 """
 
 import os

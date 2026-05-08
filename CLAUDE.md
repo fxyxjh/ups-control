@@ -31,7 +31,7 @@ python3 ups_control.py test-notify            # 测试通知管道
 
 ## 架构
 
-`ups_control.py`（约 1730 行）是整个程序的主体 — 一个仅使用标准库的单体式 CLI。结构为：一系列平铺的类定义 → CLI 命令函数 → `main()` argparse 调度器。
+`ups_control.py`（约 1900 行）是整个程序的主体 — 一个仅使用标准库的单体式 CLI。结构为：一系列平铺的类定义 → CLI 命令函数 → `main()` argparse 调度器。
 
 ### 类层次
 
@@ -69,7 +69,7 @@ python3 ups_control.py test-notify            # 测试通知管道
 ### 配置文件（全部在 `$HOME` 下）
 
 - `.ups_control.json` — 主配置（后端、阈值、通知设置）
-- `.ups_remote_hosts.json` — `{host_shutdown_delay_after_remote, hosts: [...]}`（旧版纯列表格式自动迁移）
+- `.ups_remote_hosts.json` — `{hosts: [...]}`（旧版纯列表格式自动迁移，支持可选 `mac` 字段用于 WOL）
 - `.ups_history.json` — 事件日志数组
 - `.ups_notify_queue.json` — 待处理通知
 
