@@ -16,10 +16,13 @@ python3 ups_control.py monitor                # 持续监控 + 停电自动关�
 python3 ups_control.py dashboard              # 终端实时仪表盘
 python3 ups_control.py history                # 查看历史事件
 python3 ups_control.py config                 # 查看配置和远程主机
+python3 ups_control.py config set <键> <值>    # 修改配置值（支持点分隔嵌套）
 python3 ups_control.py web                    # 启动 Web 状态页和 API（端口 8081）
 python3 ups_control.py remote-hosts list      # 列出远程主机
 python3 ups_control.py remote-hosts add       # 交互式添加远程主机
 python3 ups_control.py remote-hosts remove <名称|序号>  # 删除远程主机
+python3 ups_control.py remote-hosts enable <名称|序号>  # 启用远程主机
+python3 ups_control.py remote-hosts disable <名称|序号>  # 禁用远程主机
 python3 ups_control.py install                # 安装 systemd 服务（需要 root）
 python3 ups_control.py test-notify            # 测试通知管道
 ```
@@ -47,7 +50,7 @@ python3 ups_control.py test-notify            # 测试通知管道
 
 1. **提前 30 秒（lead）：** 通过 `virsh shutdown` 关闭虚拟机，轮询等待 + 超时 `destroy` 强制断电，中途对未关掉的 VM 补发一次关机信号。
 2. **同一提前窗口：** 并行 SSH 关闭所有已启用的远程主机。
-3. **低电量（60%）：** 再次确认 VM 和远程主机已全部关闭，然后 `wall` 通知所有登录用户 → 等待 10 秒 → `shutdown -h now`（备用链路：自定义命令 → `/sbin/shutdown` → `/usr/sbin/shutdown` → `systemctl poweroff` → `poweroff`）。
+3. **低电量（60%）：** 再次确认 VM 和远程主机已全部关闭，然后 `wall` 通知所有登录用户 → 等待 10 秒（期间每秒轮询 UPS，若市电恢复则取消关机） → `shutdown -h now`（备用链路：自定义命令 → `/sbin/shutdown` → `/usr/sbin/shutdown` → `systemctl poweroff` → `poweroff`）。
 
 如果低电量触发时 VM 或远程主机还未关闭（计时器尚未到提前窗口），则立即触发关闭，不等待计时器。
 

@@ -142,6 +142,27 @@ class UpsConfig:
         log.info(f"配置已保存到 {CONFIG_FILE}")
 
     @classmethod
+    def set_value(cls, key_path: str, value: str):
+        """按点分隔路径设置配置值，如 notify.smtp_to 或 low_battery_threshold"""
+        cfg = cls.load()
+        keys = key_path.split(".")
+        # 类型推断：当前值是什么类型就用什么类型
+        target = cfg
+        for k in keys[:-1]:
+            if k not in target:
+                target[k] = {}
+            target = target[k]
+        last = keys[-1]
+        old = target.get(last)
+        if old is not None:
+            val = type(old)(value)
+        else:
+            val = value
+        target[last] = val
+        cls.save(cfg)
+        log.info(f"配置已更新: {key_path} = {val}")
+
+    @classmethod
     def show(cls):
         cfg = cls.load()
         hosts = RemoteHostsManager.load()
@@ -354,13 +375,11 @@ class RemoteHostsManager:
 
     .ups_remote_hosts.json 格式:
       {
-        "host_shutdown_delay_after_remote": 120,   // 远程关机后宿主机关机等待秒数
         "hosts": [{...}, ...]
       }
     兼容旧格式（纯列表），自动迁移。
     """
 
-    DEFAULT_HOST_SHUTDOWN_DELAY = 120
     _cache: Optional[dict] = None
 
     @classmethod
@@ -372,13 +391,13 @@ class RemoteHostsManager:
                 data = json.loads(REMOTE_HOSTS_FILE.read_text())
                 if isinstance(data, list):
                     # 旧格式自动迁移
-                    data = {"host_shutdown_delay_after_remote": cls.DEFAULT_HOST_SHUTDOWN_DELAY, "hosts": data}
+                    data = {"hosts": data}
                     cls._save_raw(data)
                 cls._cache = data
                 return data
             except Exception as e:
                 log.warning(f"远程主机文件读取失败: {e}")
-        default = {"host_shutdown_delay_after_remote": cls.DEFAULT_HOST_SHUTDOWN_DELAY, "hosts": []}
+        default = {"hosts": []}
         cls._cache = default
         return default
 
@@ -397,19 +416,6 @@ class RemoteHostsManager:
         data["hosts"] = hosts
         cls._save_raw(data)
         log.info(f"远程主机配置已保存到 {REMOTE_HOSTS_FILE}")
-
-    @classmethod
-    def get_host_shutdown_delay(cls) -> int:
-        """获取远程关机后宿主机关机等待秒数"""
-        return cls._load_raw().get("host_shutdown_delay_after_remote", cls.DEFAULT_HOST_SHUTDOWN_DELAY)
-
-    @classmethod
-    def set_host_shutdown_delay(cls, seconds: int):
-        """设置远程关机后宿主机关机等待秒数"""
-        data = cls._load_raw()
-        data["host_shutdown_delay_after_remote"] = seconds
-        cls._save_raw(data)
-        log.info(f"宿主机关机等待延时已设为 {seconds}s")
 
     @classmethod
     def add_interactive(cls):
@@ -497,6 +503,37 @@ class RemoteHostsManager:
                 return
         except ValueError:
             pass
+
+        print(f"  ❌ 未找到主机 '{identifier}'")
+
+    @classmethod
+    def set_enabled(cls, identifier: str, enabled: bool):
+        """按名称或序号启用/禁用远程主机"""
+        hosts = cls.load()
+        if not hosts:
+            print("  ❌ 没有远程主机")
+            return
+
+        idx = None
+        try:
+            idx = int(identifier) - 1
+            if 0 <= idx < len(hosts):
+                hosts[idx]["enabled"] = enabled
+                cls.save(hosts)
+                action = "已启用" if enabled else "已禁用"
+                print(f"  ✅ 主机 '{hosts[idx]['name']}' {action}")
+                return
+        except ValueError:
+            pass
+
+        # 按名称匹配
+        matched = [h for h in hosts if h["name"] == identifier]
+        if matched:
+            matched[0]["enabled"] = enabled
+            cls.save(hosts)
+            action = "已启用" if enabled else "已禁用"
+            print(f"  ✅ 主机 '{identifier}' {action}")
+            return
 
         print(f"  ❌ 未找到主机 '{identifier}'")
 
@@ -1075,6 +1112,8 @@ class UpsController:
         first = True
         vms_shutdown_triggered = False
         remote_shutdown_triggered = False
+        query_failures = 0
+        disconnect_notified = False
 
         print("╔══════════════════════════════════════════╗")
         print("║     UPS 监控程序已启动                    ║")
@@ -1104,12 +1143,23 @@ class UpsController:
             info = self.query()
 
             if info is None:
+                query_failures += 1
                 if first:
                     log.error("无法获取 UPS 状态 — 请检查连接")
                     first = False
+                if query_failures == 3 and not disconnect_notified:
+                    log.error("UPS 连接连续失败 3 次，可能已断开")
+                    Notifier.send("连接断开", "⚠ UPS 后端查询连续失败，请检查 USB 连接或 apcaccess 服务")
+                    disconnect_notified = True
                 time.sleep(poll)
                 continue
             first = False
+            # 查询成功，重置失败计数
+            if disconnect_notified:
+                log.info("UPS 连接已恢复")
+                Notifier.send("连接恢复", "✅ UPS 后端查询已恢复正常")
+            query_failures = 0
+            disconnect_notified = False
 
             now_online = info.online
 
@@ -1212,8 +1262,15 @@ class UpsController:
         except Exception:
             pass
 
-        log.info("等待 10 秒后关机...")
-        time.sleep(10)
+        log.info("等待 10 秒后关机（期间检测市电恢复）...")
+        for _ in range(10):
+            time.sleep(1)
+            check = self.query()
+            if check and check.online:
+                log.info("✅ 市电已恢复，取消关机！")
+                HistoryManager.add("SHUTDOWN_CANCELLED", "市电在关机等待期间恢复，取消关机")
+                Notifier.send("取消关机", "✅ 市电已恢复，宿主机不关机")
+                return
 
         cmd = self.config.get("shutdown_cmd", "/sbin/shutdown -h now")
         log.info(f"执行关机命令: {cmd}")
@@ -1662,6 +1719,14 @@ def cmd_test_notify(controller: UpsController, args):
     log.info("通知测试已完成（桌面弹窗 / 邮件 / Webhook / 队列）")
 
 
+def cmd_config(args):
+    """配置管理"""
+    if args.config_cmd == "set":
+        UpsConfig.set_value(args.key, args.value)
+    else:
+        UpsConfig.show()
+
+
 def cmd_remote_hosts(args):
     """远程主机管理"""
     if not args.remote_cmd:
@@ -1677,9 +1742,14 @@ def cmd_remote_hosts(args):
             print("用法: python3 ups_control.py remote-hosts remove <名称|序号>")
             return
         RemoteHostsManager.remove(args.id)
+    elif args.remote_cmd in ("enable", "disable"):
+        if not args.id:
+            print(f"用法: python3 ups_control.py remote-hosts {args.remote_cmd} <名称|序号>")
+            return
+        RemoteHostsManager.set_enabled(args.id, args.remote_cmd == "enable")
     else:
         print(f"未知子命令: {args.remote_cmd}")
-        print("可用命令: list, add, remove")
+        print("可用命令: list, add, remove, enable, disable")
 
 
 # ============================================================
@@ -1706,7 +1776,11 @@ def main():
     p = sub.add_parser("history", help="显示历史事件")
     p.add_argument("-n", "--limit", type=int, default=20, help="显示条数 (默认 20)")
 
-    sub.add_parser("config", help="查看配置")
+    p = sub.add_parser("config", help="查看配置")
+    cs = p.add_subparsers(dest="config_cmd", help="子命令")
+    cp = cs.add_parser("set", help="修改配置值")
+    cp.add_argument("key", help="配置键（支持点分隔嵌套，如 notify.smtp_to）")
+    cp.add_argument("value", help="配置值")
 
     p = sub.add_parser("web", help="启动 Web 状态页和 API")
     p.add_argument("-p", "--port", type=int, default=8081, help="监听端口 (默认 8081)")
@@ -1722,6 +1796,9 @@ def main():
     rsub.add_parser("add", help="添加远程主机")
     rp = rsub.add_parser("remove", help="删除远程主机")
     rp.add_argument("id", nargs="?", help="主机名称或序号")
+    for cmd in ("enable", "disable"):
+        rp = rsub.add_parser(cmd, help=f"{'启用' if cmd == 'enable' else '禁用'}远程主机")
+        rp.add_argument("id", nargs="?", help="主机名称或序号")
 
     args = parser.parse_args()
 
@@ -1745,7 +1822,7 @@ def main():
 
     # 不需要 controller 的命令
     if args.command == "config":
-        UpsConfig.show()
+        cmd_config(args)
         return
     if args.command == "remote-hosts":
         cmd_remote_hosts(args)
