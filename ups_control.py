@@ -28,6 +28,8 @@ import subprocess
 import shutil
 import smtplib
 import fcntl
+import socket
+import struct
 import urllib.request
 from datetime import datetime
 from email.mime.text import MIMEText
@@ -84,6 +86,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "smtp_starttls": True,
     },
     "history_max": 1000,
+    "wol_enabled": False,
 }
 
 # 默认关机命令（按 type）
@@ -460,6 +463,8 @@ class RemoteHostsManager:
         delay_str = input("  关机延时秒数（收到指令后等待 N 秒关机，默认 0）: ").strip()
         shutdown_delay = int(delay_str) if delay_str else 0
 
+        mac = input("  MAC 地址（可留空，用于 WOL 唤醒，格式 XX:XX:XX:XX:XX:XX）: ").strip() or ""
+
         entry = {
             "name": name,
             "host": host,
@@ -470,6 +475,8 @@ class RemoteHostsManager:
             "enabled": True,
             "shutdown_delay": shutdown_delay,
         }
+        if mac:
+            entry["mac"] = mac
         if custom_cmd:
             entry["shutdown_cmd"] = custom_cmd
 
@@ -563,6 +570,8 @@ class RemoteHostsManager:
             print(f"      SSH 密钥: {h.get('ssh_key','')}")
             print(f"      关机命令: {cmd}")
             print(f"      关机延时: {host_delay}s（收到指令后等待）")
+            if h.get("mac"):
+                print(f"      MAC 地址: {h['mac']}")
             print()
 
     @classmethod
@@ -1174,6 +1183,7 @@ class UpsController:
                 Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
                 if self.config.get("restart_vms_on_ac_restore", True) and vms_shutdown_triggered:
                     self._start_vms()
+                    self._wake_remote_hosts()
 
             if now_online:
                 battery_seconds = 0
@@ -1412,6 +1422,38 @@ class UpsController:
                 log.error(f"  ❌ VM {name} 启动异常: {e}")
         if started:
             Notifier.send("VM已启动", f"🖥️ 市电已恢复，已启动虚拟机: {', '.join(started)}")
+
+    # ----------------------------------------------------------
+    #  WOL 唤醒（市电恢复后）
+    # ----------------------------------------------------------
+
+    def _wake_remote_hosts(self):
+        """市电恢复后发送 WOL 魔术包唤醒已配置的远程主机"""
+        if not self.config.get("wol_enabled", False):
+            return
+
+        hosts = RemoteHostsManager.get_enabled()
+        targets = [h for h in hosts if h.get("type") == "synology" and h.get("mac")]
+        if not targets:
+            return
+
+        log.info("市电恢复，发送 WOL 魔术包...")
+        for h in targets:
+            mac = h["mac"]
+            try:
+                # 魔术包: 6 字节 0xFF + 16 次 MAC 地址
+                addr_bytes = [int(b, 16) for b in mac.split(":")]
+                hw_addr = struct.pack("BBBBBB", *addr_bytes)
+                packet = b"\xff" * 6 + hw_addr * 16
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.sendto(packet, ("255.255.255.255", 9))
+                sock.close()
+                log.info(f"  ✅ WOL 魔术包已发送 → {h['name']} ({mac})")
+                HistoryManager.add("WOL_SENT", f"WOL 魔术包已发送 → {h['name']} ({mac})")
+            except Exception as e:
+                log.error(f"  ❌ {h['name']} WOL 发送失败: {e}")
+                HistoryManager.add("WOL_FAIL", f"WOL 发送失败 → {h['name']}: {e}")
 
     # ----------------------------------------------------------
     #  仪表盘

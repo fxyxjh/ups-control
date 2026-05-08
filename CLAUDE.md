@@ -54,7 +54,7 @@ python3 ups_control.py test-notify            # 测试通知管道
 
 如果低电量触发时 VM 或远程主机还未关闭（计时器尚未到提前窗口），则立即触发关闭，不等待计时器。
 
-市电恢复后：自动启动 VM（优先使用 `vm_auto_start_names`，为空则回退到 `vm_names`）。
+市电恢复后：自动启动 VM（优先使用 `vm_auto_start_names`，为空则回退到 `vm_names`），若 `wol_enabled` 为 true 则同时发送 WOL 魔术包唤醒配置了 MAC 地址的 synology 类型远程主机。
 
 ### 通知
 
