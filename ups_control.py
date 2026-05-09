@@ -1444,7 +1444,13 @@ class UpsController:
         if not targets:
             return
 
-        log.info("市电恢复，发送 WOL 魔术包...")
+        # 收集物理网口（排除虚拟网口: lo, virbr, docker, veth, br-）
+        phys_ifs = []
+        for ifname in sorted(os.listdir("/sys/class/net")):
+            if ifname == "lo" or any(ifname.startswith(p) for p in ("virbr", "docker", "veth", "br-")):
+                continue
+            phys_ifs.append(ifname)
+        log.info(f"市电恢复，发送 WOL 魔术包（物理网口: {', '.join(phys_ifs) or '无'}）...")
         for h in targets:
             mac = h["mac"]
             try:
@@ -1452,10 +1458,12 @@ class UpsController:
                 addr_bytes = [int(b, 16) for b in mac.split(":")]
                 hw_addr = struct.pack("BBBBBB", *addr_bytes)
                 packet = b"\xff" * 6 + hw_addr * 16
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                sock.sendto(packet, ("255.255.255.255", 9))
-                sock.close()
+                for ifname in phys_ifs:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode())
+                    sock.sendto(packet, ("255.255.255.255", 9))
+                    sock.close()
                 log.info(f"  ✅ WOL 魔术包已发送 → {h['name']} ({mac})")
                 HistoryManager.add("WOL_SENT", f"WOL 魔术包已发送 → {h['name']} ({mac})")
             except Exception as e:
