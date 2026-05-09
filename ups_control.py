@@ -1444,10 +1444,13 @@ class UpsController:
         if not targets:
             return
 
-        # 收集物理网口（排除虚拟网口: lo, virbr, docker, veth, br-）
+        # 收集物理网口（排除虚拟网口和非接口文件如 bonding_masters）
         phys_ifs = []
+        skip_pfx = ("lo", "virbr", "docker", "veth", "br-", "vnet", "bonding_")
         for ifname in sorted(os.listdir("/sys/class/net")):
-            if ifname == "lo" or any(ifname.startswith(p) for p in ("virbr", "docker", "veth", "br-")):
+            if any(ifname.startswith(p) for p in skip_pfx):
+                continue
+            if not os.path.isdir(f"/sys/class/net/{ifname}"):
                 continue
             phys_ifs.append(ifname)
         log.info(f"市电恢复，发送 WOL 魔术包（物理网口: {', '.join(phys_ifs) or '无'}）...")
