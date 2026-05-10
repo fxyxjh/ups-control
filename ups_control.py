@@ -52,10 +52,21 @@ HOME = Path.home()
 # systemd 服务以 root 运行，Path.home()=/root 没有用户配置，
 # 需要找到实际用户的 HOME 目录
 if os.geteuid() == 0 and not (HOME / ".ups_control.json").exists():
-    for p in sorted(Path("/home").iterdir()):
+    # 优先通过 SUDO_USER 找到原始用户
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        p = Path("/home") / sudo_user
         if p.is_dir() and (p / ".ups_control.json").exists():
             HOME = p
-            break
+        else:
+            HOME = Path(os.path.expanduser(f"~{sudo_user}"))
+            if not (HOME / ".ups_control.json").exists():
+                HOME = Path.home()
+    else:
+        for p in sorted(Path("/home").iterdir()):
+            if p.is_dir() and (p / ".ups_control.json").exists():
+                HOME = p
+                break
 
 CONFIG_FILE = HOME / ".ups_control.json"
 HISTORY_FILE = HOME / ".ups_history.json"
@@ -71,11 +82,13 @@ QEMU_URI = "qemu:///system"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "backend": "auto",
     "poll_interval": 5,
-    "shutdown_delay": 60,
     "shutdown_cmd": "/sbin/shutdown -h now",
     "low_battery_threshold": 60,
     "shutdown_vms": True,
-    "vm_shutdown_lead": 30,
+    "vm_shutdown_delay": 30,       # 停电后 N 秒开始关闭 VM
+    "vm_shutdown_timeout": 30,     # VM 关机等待超时（秒）
+    "remote_shutdown_delay": 30,   # 停电后 N 秒开始关闭远程主机
+    "shutdown_order": "vms_first",
     "vm_names": [],
     "vm_auto_start_names": [],
     "remote_shutdown_timeout": 30,
@@ -84,6 +97,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": False,
         "webhook_url": "",
         "webhook_payload_template": '{"msgtype": "text", "text": {"content": "【UPS {msg_type}】\\n{message}"}}',
+        "webhook_cooldown": 30,
         "smtp_host": "",
         "smtp_port": 587,
         "smtp_user": "",
@@ -93,6 +107,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "history_max": 1000,
     "wol_enabled": False,
+    "wol_interfaces": [],
+    "wol_broadcast": "255.255.255.255",
 }
 
 # 默认关机命令（按 type）
@@ -101,6 +117,39 @@ DEFAULT_REMOTE_CMDS: Dict[str, str] = {
     "synology": "sudo poweroff",
     "linux": "sudo poweroff",
 }
+
+# 配置页面的配置项描述
+CONFIG_FIELDS = [
+    ("backend", "UPS 后端", "select", "auto", ["auto", "apcaccess", "upower", "nut"]),
+    ("poll_interval", "轮询间隔（秒）", "number", 5),
+    ("history_max", "历史记录最大条数", "number", 1000),
+    ("", "──── 关机设置 ────", "sep"),
+    ("low_battery_threshold", "低电量关机阈值（%）", "number", 60),
+    ("shutdown_vms", "停电时关闭虚拟机", "bool", True),
+    ("vm_shutdown_delay", "VM 关机延迟（停电后秒数）", "number", 30),
+    ("vm_shutdown_timeout", "VM 关机等待超时（秒）", "number", 30),
+    ("remote_shutdown_delay", "远程主机关机延迟（停电后秒数）", "number", 30),
+    ("shutdown_order", "关机顺序", "select", "vms_first", ["vms_first", "remote_first"]),
+    ("remote_shutdown_timeout", "远程主机关机超时（秒）", "number", 30),
+    ("shutdown_cmd", "宿主机自定义关机命令", "text", "/sbin/shutdown -h now"),
+    ("", "──── 市电恢复 ────", "sep"),
+    ("restart_vms_on_ac_restore", "市电恢复后启动 VM", "bool", True),
+    ("vm_names", "VM 名称列表（JSON 数组）", "text", "[]"),
+    ("vm_auto_start_names", "自动启动的 VM 列表（JSON 数组）", "text", "[]"),
+    ("", "──── WOL 网络唤醒 ────", "sep"),
+    ("wol_enabled", "启用 WOL", "bool", False),
+    ("wol_interfaces", "WOL 网口白名单（JSON 数组）", "text", "[]"),
+    ("wol_broadcast", "WOL 广播地址", "text", "255.255.255.255"),
+    ("", "──── 通知设置 ────", "sep"),
+    ("notify.enabled", "启用通知", "bool", False),
+    ("notify.webhook_url", "Webhook URL", "text", ""),
+    ("notify.webhook_cooldown", "Webhook 限流间隔（秒）", "number", 30),
+    ("notify.smtp_host", "SMTP 服务器", "text", ""),
+    ("notify.smtp_port", "SMTP 端口", "number", 587),
+    ("notify.smtp_starttls", "SMTP 使用 STARTTLS", "bool", True),
+    ("notify.smtp_user", "SMTP 用户名", "text", ""),
+    ("notify.smtp_to", "收件人（多个用逗号分隔）", "text", ""),
+]
 
 
 # ============================================================
@@ -119,6 +168,22 @@ log = logging.getLogger("ups")
 #  UpsConfig — 配置管理
 # ============================================================
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    """深度合并两个字典，嵌套的 dict 递归合并而非覆盖"""
+    result = {}
+    for key in set(base) | set(override):
+        if key in base and key in override:
+            if isinstance(base[key], dict) and isinstance(override[key], dict):
+                result[key] = _deep_merge(base[key], override[key])
+            else:
+                result[key] = override[key]
+        elif key in base:
+            result[key] = base[key]
+        else:
+            result[key] = override[key]
+    return result
+
+
 class UpsConfig:
     """UPS 控制程序配置管理"""
 
@@ -131,7 +196,7 @@ class UpsConfig:
         if CONFIG_FILE.exists():
             try:
                 data = json.loads(CONFIG_FILE.read_text())
-                cls._cache = {**DEFAULT_CONFIG, **data}
+                cls._cache = _deep_merge(DEFAULT_CONFIG, data)
                 return cls._cache
             except Exception as e:
                 log.warning(f"配置文件读取失败，使用默认配置: {e}")
@@ -151,7 +216,7 @@ class UpsConfig:
         log.info(f"配置已保存到 {CONFIG_FILE}")
 
     @classmethod
-    def set_value(cls, key_path: str, value: str):
+    def set_value(cls, key_path: str, value):
         """按点分隔路径设置配置值，如 notify.smtp_to 或 low_battery_threshold"""
         cfg = cls.load()
         keys = key_path.split(".")
@@ -164,7 +229,31 @@ class UpsConfig:
         last = keys[-1]
         old = target.get(last)
         if old is not None:
-            val = type(old)(value)
+            if isinstance(old, bool):
+                # 处理 Web API 传入的 JSON bool 和 CLI 传入的字符串
+                if isinstance(value, bool):
+                    val = value
+                else:
+                    val = str(value).lower() in ("true", "1", "yes", "on")
+            elif isinstance(old, (int, float)) and isinstance(value, str):
+                try:
+                    val = type(old)(value)
+                except (ValueError, TypeError):
+                    log.error(f"无效的值 '{value}'，期望类型 {type(old).__name__}")
+                    return
+            elif isinstance(old, list) and isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                    if not isinstance(parsed, list):
+                        log.error(f"无效的值 '{value}'，期望 JSON 数组")
+                        return
+                    val = parsed
+                except (json.JSONDecodeError, TypeError):
+                    log.error(f"无效的值 '{value}'，期望 JSON 数组")
+                    return
+            else:
+                # value 已是正确类型（如从 Web API 传入的 int/list/dict）
+                val = value
         else:
             val = value
         target[last] = val
@@ -260,9 +349,10 @@ class HistoryManager:
 
 class Notifier:
     """发送桌面通知并写入通知队列"""
+    _last_webhook_time: Dict[str, float] = {}
 
     @classmethod
-    def send(cls, msg_type: str, message: str):
+    def send(cls, msg_type: str, message: str, info: Optional["UPSInfo"] = None):
         cfg = UpsConfig.load().get("notify", {})
         if not cfg.get("enabled", False):
             return
@@ -281,7 +371,7 @@ class Notifier:
         cls._send_email(msg_type, message)
 
         # Webhook 通知（微信/钉钉/企业微信等）
-        cls._send_webhook(msg_type, message)
+        cls._send_webhook(msg_type, message, info)
 
         # 写入队列文件（读-改-写全程加锁，避免与 debug_queue.py 竞态）
         try:
@@ -331,8 +421,8 @@ class Notifier:
             else:
                 server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15)
 
-            user = cfg.get("smtp_user", "")
-            passwd = cfg.get("smtp_pass", "")
+            user = cfg.get("smtp_user", "").strip()
+            passwd = cfg.get("smtp_pass", "").strip()
             if user and passwd:
                 server.login(user, passwd)
             to_addrs = [a.strip() for a in cfg["smtp_to"].split(",") if a.strip()]
@@ -347,12 +437,32 @@ class Notifier:
                     pass
 
     @classmethod
-    def _send_webhook(cls, msg_type: str, message: str):
+    def _send_webhook(cls, msg_type: str, message: str, info: Optional["UPSInfo"] = None):
         """发送 Webhook 通知（微信/钉钉/企业微信机器人等）"""
         cfg = UpsConfig.load().get("notify", {})
         webhook_url = cfg.get("webhook_url", "")
         if not webhook_url:
             return
+
+        # 同类型消息限流（防抖动）
+        cooldown = int(cfg.get("webhook_cooldown", 30))
+        if cooldown > 0:
+            now = time.time()
+            last = cls._last_webhook_time.get(msg_type, 0)
+            if now - last < cooldown:
+                return
+            cls._last_webhook_time[msg_type] = now
+
+        # 构建动态字段
+        extra = {}
+        if info:
+            extra["battery_charge"] = f"{info.battery_charge:.0f}"
+            extra["runtime"] = f"{info.runtime_seconds:.0f}"
+            extra["load"] = f"{info.load_percent:.0f}"
+            extra["input_voltage"] = f"{info.input_voltage:.1f}"
+            extra["output_voltage"] = f"{info.output_voltage:.1f}"
+            extra["battery_voltage"] = f"{info.battery_voltage:.1f}"
+
         try:
             template_str = cfg.get("webhook_payload_template",
                 '{"msgtype": "text", "text": {"content": "【UPS {msg_type}】\\n{message}"}}')
@@ -360,7 +470,10 @@ class Notifier:
 
             def _replace(obj):
                 if isinstance(obj, str):
-                    return obj.replace("{msg_type}", msg_type).replace("{message}", message)
+                    s = obj.replace("{msg_type}", msg_type).replace("{message}", message)
+                    for k, v in extra.items():
+                        s = s.replace(f"{{{k}}}", v)
+                    return s
                 if isinstance(obj, dict):
                     return {k: _replace(v) for k, v in obj.items()}
                 if isinstance(obj, list):
@@ -721,7 +834,7 @@ class UpowerBackend(UpsBackend):
                 val = val.strip()
                 info.raw[key] = val
                 if "state" in key:
-                    info.online = val.lower() in ("fully-charged", "charging", "pending-charge")
+                    info.online = val.lower() not in ("discharging", "empty", "pending-discharge")
                 elif "percentage" in key:
                     info.battery_charge = float(val.replace("%", "").strip())
                 elif "voltage" in key:
@@ -1118,9 +1231,10 @@ class UpsController:
     def monitor(self):
         """持续监控 UPS，VM/远程提前关机，宿主机低电量关机"""
         poll = self.config.get("poll_interval", 5)
-        delay = self.config.get("shutdown_delay", 60)
         low_bat = self.config.get("low_battery_threshold", 20)
-        vm_lead = self.config.get("vm_shutdown_lead", 30)
+        vm_delay = self.config.get("vm_shutdown_delay", self.config.get("vm_shutdown_lead", 30))
+        remote_delay = self.config.get("remote_shutdown_delay", self.config.get("remote_shutdown_lead", 30))
+        shutdown_order = self.config.get("shutdown_order", "vms_first")
 
         battery_seconds = 0
         prev_online = True
@@ -1137,24 +1251,37 @@ class UpsController:
         print(f"  轮询间隔: {poll}s  低电量关机阈值: {low_bat}%")
         print(f"  宿主机: 仅在电池 ≤ {low_bat}% 时关机")
         if self.config.get("shutdown_vms", True):
-            print(f"  VM 关机: 停电后 {delay - vm_lead}s 关闭虚拟机")
+            print(f"  VM 关机: 停电后 {vm_delay}s")
             if self.config.get("restart_vms_on_ac_restore", True):
                 print(f"  VM 重启: 市电恢复后自动启动")
         remote_count = len(RemoteHostsManager.get_enabled())
         if remote_count > 0:
-            print(f"  远程主机: {remote_count} 台（停电后 {delay - vm_lead}s SSH 关机）")
+            print(f"  远程主机: {remote_count} 台（停电后 {remote_delay}s SSH 关机）")
+        if shutdown_order == "remote_first":
+            print(f"  关机顺序: 远程主机 → VM → 宿主机")
+        else:
+            print(f"  关机顺序: VM → 远程主机 → 宿主机")
         print(f"  按 Ctrl+C 停止监控")
         print()
 
+        # 服务启动时自动 WOL 唤醒已配置的远程主机
+        if self.config.get("wol_enabled", False):
+            hosts = RemoteHostsManager.get_enabled()
+            if any(h.get("type") == "synology" and h.get("mac") for h in hosts):
+                log.info("服务启动，发送 WOL 唤醒...")
+                self._wake_remote_hosts()
+                HistoryManager.add("WOL_BOOT", "服务启动，发送 WOL 魔术包")
+
         def handle_signal(sig, frame):
             print()
-            HistoryManager.add("STOP", "用户停止监控")
-            sys.exit(0)
+            log.info("收到停止信号，监控循环即将退出...")
+            self._stop_monitor = True
 
         signal.signal(signal.SIGTERM, handle_signal)
         signal.signal(signal.SIGINT, handle_signal)
 
-        while True:
+        self._stop_monitor = False
+        while not self._stop_monitor:
             info = self.query()
 
             if info is None:
@@ -1182,11 +1309,11 @@ class UpsController:
             if prev_online and not now_online:
                 HistoryManager.add("POWER_LOST", "⚠ 市电中断，切换到电池供电!", info.to_dict())
                 log.warning("⚠ 市电中断！UPS 切换到电池供电")
-                Notifier.send("停电", f"⚠ 市电中断！UPS 切换电池供电，电量 ≤{low_bat}% 时关机。当前电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%")
+                Notifier.send("停电", f"⚠ 市电中断！UPS 切换电池供电，电量 ≤{low_bat}% 时关机。当前电量: {info.battery_charge:.0f}%，负载: {info.load_percent:.0f}%", info)
             elif not prev_online and now_online:
                 HistoryManager.add("POWER_RESTORED", "✅ 市电已恢复", info.to_dict())
                 log.info("✅ 市电已恢复")
-                Notifier.send("来电", "✅ 市电已恢复，系统正常运行")
+                Notifier.send("来电", "✅ 市电已恢复，系统正常运行", info)
                 if self.config.get("restart_vms_on_ac_restore", True) and vms_shutdown_triggered:
                     self._start_vms()
                 if remote_shutdown_triggered:
@@ -1204,27 +1331,46 @@ class UpsController:
                 battery_seconds += poll
                 print(f"\r{' ' * 60}\r", end="", flush=True)
 
-                # ---- 步骤 1: 提前关闭虚拟机 ----
-                if (self.config.get("shutdown_vms", True)
-                        and not vms_shutdown_triggered
-                        and battery_seconds >= max(0, delay - vm_lead)):
-                    log.warning(f"═══ 电池供电已达 {battery_seconds}s，提前关闭虚拟机！═══")
-                    HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
-                    Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
-                    self._shutdown_vms()
-                    vms_shutdown_triggered = True
+                # ---- 关机步骤 (根据 shutdown_order 决定先后) ----
+                vm_ready = battery_seconds >= max(0, vm_delay)
+                remote_ready = battery_seconds >= max(0, remote_delay)
 
-                # ---- 步骤 2: 提前关闭远程主机 ----
-                remote_lead = battery_seconds >= max(0, delay - vm_lead)
-                if not remote_shutdown_triggered and remote_lead:
-                    remote_hosts = RemoteHostsManager.get_enabled()
-                    if remote_hosts:
-                        max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
-                        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
-                        Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
-                        RemoteShutdown.shutdown_all()
-                        log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
-                    remote_shutdown_triggered = True
+                if shutdown_order == "remote_first":
+                    if not remote_shutdown_triggered and remote_ready:
+                        remote_hosts = RemoteHostsManager.get_enabled()
+                        if remote_hosts:
+                            max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
+                            log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
+                            Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
+                            RemoteShutdown.shutdown_all()
+                            log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+                        remote_shutdown_triggered = True
+                    if (self.config.get("shutdown_vms", True)
+                            and not vms_shutdown_triggered
+                            and vm_ready):
+                        log.warning(f"═══ 电池供电已达 {battery_seconds}s，关闭虚拟机！═══")
+                        HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
+                        Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
+                        self._shutdown_vms()
+                        vms_shutdown_triggered = True
+                else:
+                    if (self.config.get("shutdown_vms", True)
+                            and not vms_shutdown_triggered
+                            and vm_ready):
+                        log.warning(f"═══ 电池供电已达 {battery_seconds}s，关闭虚拟机！═══")
+                        HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
+                        Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
+                        self._shutdown_vms()
+                        vms_shutdown_triggered = True
+                    if not remote_shutdown_triggered and remote_ready:
+                        remote_hosts = RemoteHostsManager.get_enabled()
+                        if remote_hosts:
+                            max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
+                            log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
+                            Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
+                            RemoteShutdown.shutdown_all()
+                            log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+                        remote_shutdown_triggered = True
 
                 # ---- 步骤 3: 低电量检查（VM 和远程主机必须已关） ----
                 if info.battery_charge <= low_bat:
@@ -1248,7 +1394,7 @@ class UpsController:
                     else:
                         log.warning(f"⚠ 电池电量过低 ({info.battery_charge:.0f}%)，VM/远程已关闭，执行宿主机！")
                         HistoryManager.add("LOW_BATTERY", f"电池电量 {info.battery_charge:.0f}%，VM/远程已关闭，触发关机", info.to_dict())
-                        Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，宿主机立即关机！")
+                        Notifier.send("低电量", f"🔋 电池电量过低 ({info.battery_charge:.0f}%)，宿主机立即关机！", info)
                         self._do_shutdown(info)
                         return
 
@@ -1263,6 +1409,11 @@ class UpsController:
 
             prev_online = now_online
             time.sleep(poll)
+
+        # 停止循环后的清理
+        print()
+        HistoryManager.add("STOP", "用户停止监控")
+        log.info("监控循环已退出")
 
     # ----------------------------------------------------------
     #  关机流程
@@ -1347,7 +1498,7 @@ class UpsController:
                 log.error(f"  关闭 {name} 失败: {e}")
 
         # 轮询等待，对卡住的 VM 补发 shutdown
-        timeout = self.config.get("vm_shutdown_lead", 30)
+        timeout = self.config.get("vm_shutdown_timeout", 30)
         log.info(f"等待虚拟机完全关闭（最长 {timeout}s）...")
         deadline = time.time() + timeout
         retried: set = set()
@@ -1444,16 +1595,34 @@ class UpsController:
         if not targets:
             return
 
-        # 收集物理网口（排除虚拟网口和非接口文件如 bonding_masters）
-        phys_ifs = []
-        skip_pfx = ("lo", "virbr", "docker", "veth", "br-", "vnet", "bonding_")
-        for ifname in sorted(os.listdir("/sys/class/net")):
-            if any(ifname.startswith(p) for p in skip_pfx):
-                continue
-            if not os.path.isdir(f"/sys/class/net/{ifname}"):
-                continue
-            phys_ifs.append(ifname)
-        log.info(f"市电恢复，发送 WOL 魔术包（物理网口: {', '.join(phys_ifs) or '无'}）...")
+        # 收集物理网口
+        wol_ifs = self.config.get("wol_interfaces", [])
+        if wol_ifs:
+            # 白名单模式
+            phys_ifs = [n for n in wol_ifs if os.path.isdir(f"/sys/class/net/{n}")]
+        else:
+            # 自动检测：优先选有 device 符号链接的物理网口
+            phys_ifs = []
+            skip_pfx = ("lo", "virbr", "docker", "veth", "br-", "vnet", "bonding_")
+            for ifname in sorted(os.listdir("/sys/class/net")):
+                if any(ifname.startswith(p) for p in skip_pfx):
+                    continue
+                if not os.path.isdir(f"/sys/class/net/{ifname}"):
+                    continue
+                # 有 device 符号链接的是物理设备（PCI/USB 网卡）
+                if os.path.islink(f"/sys/class/net/{ifname}/device"):
+                    phys_ifs.append(ifname)
+            # 回退：如果没找到物理设备，用黑名单过滤后的全部接口
+            if not phys_ifs:
+                skip_pfx = ("lo", "virbr", "docker", "veth", "br-", "vnet", "bonding_")
+                for ifname in sorted(os.listdir("/sys/class/net")):
+                    if any(ifname.startswith(p) for p in skip_pfx):
+                        continue
+                    if not os.path.isdir(f"/sys/class/net/{ifname}"):
+                        continue
+                    phys_ifs.append(ifname)
+        broadcast = self.config.get("wol_broadcast", "255.255.255.255")
+        log.info(f"发送 WOL 魔术包（网口: {', '.join(phys_ifs) or '无'}，广播: {broadcast}）...")
         for h in targets:
             mac = h["mac"]
             try:
@@ -1465,7 +1634,7 @@ class UpsController:
                     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode())
-                    sock.sendto(packet, ("255.255.255.255", 9))
+                    sock.sendto(packet, (broadcast, 9))
                     sock.close()
                 log.info(f"  ✅ WOL 魔术包已发送 → {h['name']} ({mac})")
                 HistoryManager.add("WOL_SENT", f"WOL 魔术包已发送 → {h['name']} ({mac})")
@@ -1578,6 +1747,222 @@ WantedBy=multi-user.target
 #  Web 状态页
 # ============================================================
 
+# ============================================================
+#  Web 设置页 HTML
+# ============================================================
+
+SETTINGS_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UPS 设置</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+         background: #0f172a; color: #e2e8f0; min-height: 100vh; padding: 20px; }
+  .container { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; color: #38bdf8; margin-bottom: 4px; }
+  .subtitle { color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; }
+  .back-link { color: #64748b; text-decoration: none; font-size: 0.9rem; }
+  .back-link:hover { color: #38bdf8; }
+  .section { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .section-title { font-size: 0.85rem; color: #38bdf8; font-weight: 600; margin-bottom: 16px;
+                   text-transform: uppercase; letter-spacing: 0.5px; }
+  .field { display: flex; justify-content: space-between; align-items: center;
+           padding: 10px 0; border-bottom: 1px solid #334155; }
+  .field:last-child { border-bottom: none; }
+  .field-label { color: #94a3b8; font-size: 0.9rem; flex: 1; }
+  .field input[type="text"], .field input[type="number"], .field select {
+    background: #334155; border: 1px solid #475569; border-radius: 6px;
+    color: #e2e8f0; padding: 6px 10px; font-size: 0.85rem; width: 200px; text-align: right; }
+  .field input[type="text"]:focus, .field input[type="number"]:focus, .field select:focus {
+    outline: none; border-color: #38bdf8; }
+  .field select { cursor: pointer; }
+  .toggle { position: relative; width: 44px; height: 24px; flex-shrink: 0; }
+  .toggle input { opacity: 0; width: 0; height: 0; }
+  .toggle .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0;
+                     background: #475569; border-radius: 24px; transition: 0.3s; }
+  .toggle .slider::before { content: ""; position: absolute; height: 18px; width: 18px;
+    left: 3px; bottom: 3px; background: #e2e8f0; border-radius: 50%; transition: 0.3s; }
+  .toggle input:checked + .slider { background: #22c55e; }
+  .toggle input:checked + .slider::before { transform: translateX(20px); }
+  .actions { display: flex; gap: 12px; margin-top: 16px; }
+  .btn { padding: 10px 24px; border: none; border-radius: 8px; font-size: 0.9rem;
+         cursor: pointer; font-weight: 600; }
+  .btn-primary { background: #38bdf8; color: #0f172a; }
+  .btn-primary:hover { background: #7dd3fc; }
+  .btn-secondary { background: #334155; color: #e2e8f0; }
+  .btn-secondary:hover { background: #475569; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 24px;
+    font-size: 0.9rem; display: none; z-index: 100; }
+  .toast.success { border-color: #22c55e; color: #4ade80; }
+  .toast.error { border-color: #ef4444; color: #f87171; }
+  .loading { text-align: center; color: #64748b; padding: 40px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <a href="/" class="back-link">← 返回状态页</a>
+  <h1>⚙️ UPS 设置</h1>
+  <div class="subtitle">修改配置后点击保存</div>
+  <div id="form"></div>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+const FIELDS = [
+  {key:"backend", label:"UPS 后端", type:"select", opts:["auto","apcaccess","upower","nut"]},
+  {key:"poll_interval", label:"轮询间隔（秒）", type:"number"},
+  {key:"history_max", label:"历史记录最大条数", type:"number"},
+  {sep:true, label:"关机设置"},
+  {key:"low_battery_threshold", label:"低电量关机阈值（%）", type:"number"},
+  {key:"shutdown_vms", label:"停电时关闭虚拟机", type:"bool"},
+  {key:"vm_shutdown_delay", label:"VM 关机延迟（停电后秒数）", type:"number"},
+  {key:"vm_shutdown_timeout", label:"VM 关机等待超时（秒）", type:"number"},
+  {key:"remote_shutdown_delay", label:"远程主机关机延迟（停电后秒数）", type:"number"},
+  {key:"shutdown_order", label:"关机顺序", type:"select", opts:["vms_first","remote_first"]},
+  {key:"remote_shutdown_timeout", label:"远程主机关机超时（秒）", type:"number"},
+  {key:"shutdown_cmd", label:"宿主机自定义关机命令", type:"text"},
+  {sep:true, label:"市电恢复"},
+  {key:"restart_vms_on_ac_restore", label:"市电恢复后启动 VM", type:"bool"},
+  {key:"vm_names", label:"VM 名称列表（JSON）", type:"text"},
+  {key:"vm_auto_start_names", label:"自动启动 VM 列表（JSON）", type:"text"},
+  {sep:true, label:"WOL 网络唤醒"},
+  {key:"wol_enabled", label:"启用 WOL", type:"bool"},
+  {key:"wol_interfaces", label:"WOL 网口白名单（JSON 数组）", type:"text"},
+  {key:"wol_broadcast", label:"WOL 广播地址", type:"text"},
+  {sep:true, label:"通知设置"},
+  {key:"notify.enabled", label:"启用通知", type:"bool"},
+  {key:"notify.webhook_url", label:"Webhook URL", type:"text"},
+  {key:"notify.webhook_cooldown", label:"Webhook 限流间隔（秒）", type:"number"},
+  {key:"notify.smtp_host", label:"SMTP 服务器", type:"text"},
+  {key:"notify.smtp_port", label:"SMTP 端口", type:"number"},
+  {key:"notify.smtp_starttls", label:"SMTP 使用 STARTTLS", type:"bool"},
+  {key:"notify.smtp_user", label:"SMTP 用户名", type:"text"},
+  {key:"notify.smtp_to", label:"收件人（多个用逗号分隔）", type:"text"},
+];
+
+let orig = {};
+
+function fetchFlat(obj, prefix="") {
+  let r = {};
+  for (const [k,v] of Object.entries(obj)) {
+    const pk = prefix ? prefix+"."+k : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) Object.assign(r, fetchFlat(v, pk));
+    else r[pk] = v;
+  }
+  return r;
+}
+
+function setNested(obj, path, val) {
+  const keys = path.split(".");
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (!(keys[i] in cur)) cur[keys[i]] = {};
+    cur = cur[keys[i]];
+  }
+  cur[keys[keys.length-1]] = val;
+}
+
+async function loadConfig() {
+  const r = await fetch("/api/config");
+  const d = await r.json();
+  orig = fetchFlat(d.config || {});
+  render();
+}
+
+function render() {
+  let html = "";
+  let curSection = "";
+  for (const f of FIELDS) {
+    if (f.sep) {
+      if (curSection) html += `</div>`;
+      curSection = f.label;
+      html += `<div class="section"><div class="section-title">${f.label}</div>`;
+      continue;
+    }
+    const val = orig[f.key] ?? "";
+    html += `<div class="field"><span class="field-label">${f.label}</span>`;
+    if (f.type === "bool") {
+      const chk = val ? "checked" : "";
+      html += `<label class="toggle"><input type="checkbox" id="f_${f.key}" ${chk}
+        onchange="update('${f.key}')"><span class="slider"></span></label>`;
+    } else if (f.type === "select") {
+      html += `<select id="f_${f.key}" onchange="update('${f.key}')">`;
+      for (const o of f.opts) html += `<option value="${o}"${o===val?" selected":""}>${o}</option>`;
+      html += `</select>`;
+    } else if (f.type === "number") {
+      html += `<input type="number" id="f_${f.key}" value="${val}"
+        oninput="update('${f.key}')" step="1">`;
+    } else {
+      const sv = String(val).replace(/"/g,"&quot;");
+      html += `<input type="text" id="f_${f.key}" value="${sv}"
+        oninput="update('${f.key}')">`;
+    }
+    html += `</div>`;
+  }
+  if (curSection) html += `</div>`;
+  html += `<div class="actions">
+    <button class="btn btn-primary" onclick="save()">💾 保存</button>
+    <button class="btn btn-secondary" onclick="loadConfig()">↺ 重置</button>
+  </div>`;
+  document.getElementById("form").innerHTML = html;
+}
+
+function toast(msg, type) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.className = "toast "+type; t.style.display = "block";
+  setTimeout(() => t.style.display = "none", 3000);
+}
+
+async function save() {
+  const changes = {};
+  for (const f of FIELDS) {
+    if (f.sep) continue;
+    const el = document.getElementById("f_"+f.key);
+    if (!el) continue;
+    let val;
+    if (f.type === "bool") val = el.checked;
+    else if (f.type === "number") val = parseInt(el.value, 10);
+    else if (f.type === "select") val = el.value;
+    else val = el.value;
+    const oval = orig[f.key];
+    const isArr = Array.isArray(oval) || (f.key.includes("names") || f.key === "wol_interfaces");
+    if (isArr && typeof val === "string") {
+      try { val = JSON.parse(val); } catch(e) { val = val.split(",").map(s=>s.trim()).filter(Boolean); }
+    }
+    if (JSON.stringify(val) !== JSON.stringify(oval)) {
+      changes[f.key] = val;
+    }
+  }
+  if (Object.keys(changes).length === 0) {
+    toast("没有需要保存的更改", "error");
+    return;
+  }
+  try {
+    const r = await fetch("/api/config", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(changes)
+    });
+    const d = await r.json();
+    if (d.ok) {
+      toast("✅ 已保存 " + d.updated.length + " 项配置", "success");
+      await loadConfig();
+    } else {
+      toast("❌ 保存失败: " + (d.error || "未知错误"), "error");
+    }
+  } catch(e) {
+    toast("❌ 连接失败", "error");
+  }
+}
+
+loadConfig();
+</script>
+</body>
+</html>"""
+
 def serve_web(controller: UpsController, args):
     """启动简易 Web 状态页"""
     port = args.port
@@ -1588,18 +1973,43 @@ def serve_web(controller: UpsController, args):
 
         class UpsHandler(BaseHTTPRequestHandler):
 
+            def _send_json(self, data, status=200):
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps(data, ensure_ascii=False).encode())
+
+            def _send_html(self, html, status=200):
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html.encode())
+
             def do_GET(self):
                 if self.path == "/api/status":
                     info = self.controller.query()
-                    if info:
-                        data = info.to_dict()
-                    else:
-                        data = {"error": "UPS not available"}
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.end_headers()
-                    self.wfile.write(json.dumps(data, ensure_ascii=False).encode())
+                    self._send_json(info.to_dict() if info else {"error": "UPS not available"})
+                    return
+
+                if self.path.startswith("/api/history"):
+                    from urllib.parse import urlparse, parse_qs
+                    qs = parse_qs(urlparse(self.path).query)
+                    limit = int(qs.get("limit", ["50"])[0])
+                    self._send_json({"events": HistoryManager.load()[-limit:]})
+                    return
+
+                if self.path == "/api/config":
+                    cfg = UpsConfig.load()
+                    safe = {k: v for k, v in cfg.items() if k != "_cache"}
+                    if "notify" in safe and isinstance(safe["notify"], dict):
+                        safe["notify"] = {k: v for k, v in safe["notify"].items()
+                                          if k not in ("smtp_pass",)}
+                    self._send_json({"config": safe})
+                    return
+
+                if self.path == "/settings":
+                    self._send_html(SETTINGS_HTML)
                     return
 
                 html = """<!DOCTYPE html>
@@ -1633,6 +2043,17 @@ def serve_web(controller: UpsController, args):
   .red { background: linear-gradient(90deg, #f87171, #ef4444); }
   .loading { text-align: center; color: #64748b; padding: 40px 0; }
   .error { color: #f87171; text-align: center; padding: 20px; }
+  .section-title { font-size: 1rem; color: #38bdf8; margin-top: 24px; margin-bottom: 8px; }
+  .history-item { font-size: 0.8rem; padding: 4px 0; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; }
+  .history-item:last-child { border-bottom: none; }
+  .history-time { color: #64748b; }
+  .history-type { color: #94a3b8; }
+  .history-msg { color: #e2e8f0; text-align: right; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trend-up { color: #facc15; }
+  .trend-down { color: #f87171; }
+  .settings-btn { color: #64748b; text-decoration: none; font-size: 1.3rem; cursor: pointer; }
+  .settings-btn:hover { color: #38bdf8; }
+  .trend-flat { color: #64748b; }
 </style>
 </head>
 <body>
@@ -1642,13 +2063,36 @@ def serve_web(controller: UpsController, args):
       <h1>🔋 APC UPS 状态</h1>
       <div class="subtitle">Back-UPS BK650M2-CH</div>
     </div>
-    <div class="time-display" id="time">--</div>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <a href="/settings" class="settings-btn" title="设置">⚙️</a>
+      <div class="time-display" id="time">--</div>
+    </div>
   </div>
   <div id="status">
     <div class="loading">正在获取数据...</div>
   </div>
+  <div class="section-title">最近事件</div>
+  <div id="history">
+    <div class="loading">加载中...</div>
+  </div>
 </div>
 <script>
+let prevCharge = null;
+async function fetchHistory() {
+  try {
+    const r = await fetch('/api/history?limit=10');
+    const data = await r.json();
+    const events = (data && data.events) || [];
+    if (events.length === 0) return;
+    document.getElementById('history').innerHTML = events.reverse().map(ev =>
+      `<div class="history-item">
+        <span class="history-time">${(ev.time||'').slice(0,19)}</span>
+        <span class="history-type">[${ev.type}]</span>
+        <span class="history-msg" title="${(ev.message||'').replace(/"/g,'&quot;')}">${ev.message||''}</span>
+      </div>`
+    ).join('');
+  } catch(e) {}
+}
 async function fetchStatus() {
   try {
     const r = await fetch('/api/status');
@@ -1659,6 +2103,13 @@ async function fetchStatus() {
     const load = Math.round(d.load_pct);
     const chargeColor = charge > 60 ? 'green' : charge > 20 ? 'yellow' : 'red';
     const loadColor = load < 50 ? 'green' : load < 80 ? 'yellow' : 'red';
+    let trend = '';
+    if (prevCharge !== null) {
+      if (charge > prevCharge) trend = ' <span class="trend-up">↑</span>';
+      else if (charge < prevCharge) trend = ' <span class="trend-down">↓</span>';
+      else trend = ' <span class="trend-flat">→</span>';
+    }
+    prevCharge = charge;
     const onlineHtml = d.online ? '<span class="value online">🟢 市电正常</span>' :
                                   '<span class="value offline">🔴 电池供电</span>';
     let runtimeStr = 'N/A';
@@ -1670,7 +2121,7 @@ async function fetchStatus() {
     }
     document.getElementById('status').innerHTML = `
       <div class="status-line"><span class="label">状态</span>${onlineHtml}</div>
-      <div class="status-line"><span class="label">电池电量</span><span class="value">${charge}%</span></div>
+      <div class="status-line"><span class="label">电池电量</span><span class="value">${charge}%${trend}</span></div>
       <div class="bar-bg"><div class="bar-fill ${chargeColor}" style="width:${charge}%"></div></div>
       <div class="status-line"><span class="label">续航</span><span class="value">${runtimeStr}</span></div>
       <div class="status-line"><span class="label">输入电压</span><span class="value">${d.input_voltage}V</span></div>
@@ -1695,19 +2146,38 @@ function updateTime() {
 updateTime();
 setInterval(updateTime, 1000);
 fetchStatus();
+fetchHistory();
 setInterval(fetchStatus, 3000);
+setInterval(fetchHistory, 10000);
 </script>
 </body>
 </html>"""
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(html.encode())
+                self._send_html(html)
+
+            def do_POST(self):
+                if self.path == "/api/config":
+                    length = int(self.headers.get("Content-Length", 0))
+                    body = self.rfile.read(length)
+                    try:
+                        data = json.loads(body)
+                        cfg = UpsConfig.reload()
+                        updates = []
+                        for key, value in data.items():
+                            UpsConfig.set_value(key, value)
+                            updates.append(key)
+                        UpsConfig.reload()
+                        self._send_json({"ok": True, "updated": updates})
+                    except Exception as e:
+                        self._send_json({"ok": False, "error": str(e)}, 400)
+                    return
+                self._send_json({"error": "not found"}, 404)
 
         UpsHandler.controller = controller
         server = HTTPServer((bind, port), UpsHandler)
         log.info(f"Web 状态页启动: http://{bind}:{port}")
         log.info(f"API 接口: http://{bind}:{port}/api/status")
+        log.info(f"历史 API: http://{bind}:{port}/api/history?limit=50")
+        log.info(f"配置管理: http://{bind}:{port}/settings")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -1782,7 +2252,14 @@ def cmd_test_notify(controller: UpsController, args):
 def cmd_config(args):
     """配置管理"""
     if args.config_cmd == "set":
-        UpsConfig.set_value(args.key, args.value)
+        if args.value:
+            UpsConfig.set_value(args.key, args.value)
+        else:
+            val = input(f"请输入 {args.key} 的值: ").strip()
+            if val:
+                UpsConfig.set_value(args.key, val)
+            else:
+                print("已取消")
     else:
         UpsConfig.show()
 
@@ -1840,7 +2317,7 @@ def main():
     cs = p.add_subparsers(dest="config_cmd", help="子命令")
     cp = cs.add_parser("set", help="修改配置值")
     cp.add_argument("key", help="配置键（支持点分隔嵌套，如 notify.smtp_to）")
-    cp.add_argument("value", help="配置值")
+    cp.add_argument("value", nargs="?", help="配置值（省略时交互式输入）")
 
     p = sub.add_parser("web", help="启动 Web 状态页和 API")
     p.add_argument("-p", "--port", type=int, default=8081, help="监听端口 (默认 8081)")
