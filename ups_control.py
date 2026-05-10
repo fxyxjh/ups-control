@@ -212,15 +212,15 @@ class UpsConfig:
     @classmethod
     def save(cls, cfg: dict):
         cls._cache = cfg
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+        tmp = CONFIG_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+        os.replace(tmp, CONFIG_FILE)
         log.info(f"配置已保存到 {CONFIG_FILE}")
 
     @classmethod
-    def set_value(cls, key_path: str, value):
-        """按点分隔路径设置配置值，如 notify.smtp_to 或 low_battery_threshold"""
-        cfg = cls.load()
+    def _apply_value(cls, cfg: dict, key_path: str, value) -> bool:
+        """在 cfg 字典上应用单值修改（不写文件），返回 True 表示成功"""
         keys = key_path.split(".")
-        # 类型推断：当前值是什么类型就用什么类型
         target = cfg
         for k in keys[:-1]:
             if k not in target:
@@ -230,35 +230,56 @@ class UpsConfig:
         old = target.get(last)
         if old is not None:
             if isinstance(old, bool):
-                # 处理 Web API 传入的 JSON bool 和 CLI 传入的字符串
                 if isinstance(value, bool):
                     val = value
                 else:
                     val = str(value).lower() in ("true", "1", "yes", "on")
-            elif isinstance(old, (int, float)) and isinstance(value, str):
-                try:
-                    val = type(old)(value)
-                except (ValueError, TypeError):
-                    log.error(f"无效的值 '{value}'，期望类型 {type(old).__name__}")
-                    return
+            elif isinstance(old, (int, float)):
+                if isinstance(value, bool):
+                    log.error(f"无效的布尔值 '{value}'，期望类型 {type(old).__name__}")
+                    return False
+                if isinstance(value, str):
+                    try:
+                        val = type(old)(value)
+                    except (ValueError, TypeError):
+                        log.error(f"无效的值 '{value}'，期望类型 {type(old).__name__}")
+                        return False
+                else:
+                    val = value
             elif isinstance(old, list) and isinstance(value, str):
                 try:
                     parsed = json.loads(value)
                     if not isinstance(parsed, list):
                         log.error(f"无效的值 '{value}'，期望 JSON 数组")
-                        return
+                        return False
                     val = parsed
                 except (json.JSONDecodeError, TypeError):
                     log.error(f"无效的值 '{value}'，期望 JSON 数组")
-                    return
+                    return False
             else:
-                # value 已是正确类型（如从 Web API 传入的 int/list/dict）
                 val = value
         else:
             val = value
         target[last] = val
+        return True
+
+    @classmethod
+    def set_value(cls, key_path: str, value):
+        """按点分隔路径设置配置值，如 notify.smtp_to 或 low_battery_threshold"""
+        cfg = cls.load()
+        if cls._apply_value(cfg, key_path, value):
+            cls.save(cfg)
+            log.info(f"配置已更新: {key_path}")
+
+    @classmethod
+    def batch_set(cls, changes: dict):
+        """批量设置配置值，只写一次文件。changes: {key_path: value, ...}"""
+        cfg = cls.load()
+        for key_path, value in changes.items():
+            if cls._apply_value(cfg, key_path, value):
+                log.info(f"配置已更新: {key_path}")
         cls.save(cfg)
-        log.info(f"配置已更新: {key_path} = {val}")
+        log.info(f"批量配置已保存 ({len(changes)} 项)")
 
     @classmethod
     def show(cls):
@@ -312,20 +333,32 @@ class HistoryManager:
     def save(cls, events: list):
         cfg = UpsConfig.load()
         max_items = cfg.get("history_max", cls.MAX_DEFAULT)
-        HISTORY_FILE.write_text(
-            json.dumps(events[-max_items:], indent=2, ensure_ascii=False)
-        )
+        events = events[-max_items:]
+        tmp = HISTORY_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(events, indent=2, ensure_ascii=False))
+        os.replace(tmp, HISTORY_FILE)
 
     @classmethod
     def add(cls, event_type: str, message: str, data: dict = None):
-        events = cls.load()
-        events.append({
-            "time": datetime.now().isoformat(),
-            "type": event_type,
-            "message": message,
-            "data": data or {},
-        })
-        cls.save(events)
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = HISTORY_FILE.with_suffix(".lock")
+        try:
+            with open(lock_file, "w") as lockf:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
+                try:
+                    events = cls.load()
+                    events.append({
+                        "time": datetime.now().isoformat(),
+                        "type": event_type,
+                        "message": message,
+                        "data": data or {},
+                    })
+                    cls.save(events)
+                finally:
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
+        except Exception as e:
+            log.error(f"写入历史记录失败: {e}")
+            return
         log.info(f"[{event_type}] {message}")
 
     @classmethod
@@ -391,9 +424,9 @@ class Notifier:
                         "message": message,
                     })
                     queue = queue[-20:]
-                    f.seek(0)
-                    f.truncate()
-                    f.write(json.dumps(queue, ensure_ascii=False, indent=2))
+                    tmp = NOTIFY_QUEUE.with_suffix(f".tmp.{os.getpid()}")
+                    tmp.write_text(json.dumps(queue, ensure_ascii=False, indent=2))
+                    os.replace(tmp, NOTIFY_QUEUE)
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
         except Exception as e:
@@ -410,7 +443,8 @@ class Notifier:
             subject = f"[UPS {msg_type}] {message.split(chr(10))[0] if message else msg_type}"
             msg = MIMEText(message, "plain", "utf-8")
             msg["Subject"] = subject
-            msg["From"] = cfg.get("smtp_user", "")
+            from_addr = cfg.get("smtp_user", "").strip() or cfg["smtp_to"].split(",")[0].strip()
+            msg["From"] = from_addr
             msg["To"] = cfg["smtp_to"]
 
             smtp_host = cfg["smtp_host"]
@@ -422,11 +456,13 @@ class Notifier:
                 server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15)
 
             user = cfg.get("smtp_user", "").strip()
+            if not user:
+                user = cfg["smtp_to"].split(",")[0].strip()
             passwd = cfg.get("smtp_pass", "").strip()
             if user and passwd:
                 server.login(user, passwd)
             to_addrs = [a.strip() for a in cfg["smtp_to"].split(",") if a.strip()]
-            server.sendmail(user or cfg["smtp_to"], to_addrs, msg.as_string())
+            server.sendmail(user, to_addrs, msg.as_string())
         except Exception as e:
             log.error(f"邮件发送失败: {e}")
         finally:
@@ -505,8 +541,8 @@ class RemoteHostsManager:
     _cache: Optional[dict] = None
 
     @classmethod
-    def _load_raw(cls, use_cache: bool = True) -> dict:
-        if use_cache and cls._cache is not None:
+    def _load_raw(cls) -> dict:
+        if cls._cache is not None:
             return cls._cache
         if REMOTE_HOSTS_FILE.exists():
             try:
@@ -526,7 +562,9 @@ class RemoteHostsManager:
     @classmethod
     def _save_raw(cls, data: dict):
         cls._cache = data
-        REMOTE_HOSTS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        tmp = REMOTE_HOSTS_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        os.replace(tmp, REMOTE_HOSTS_FILE)
 
     @classmethod
     def load(cls) -> list:
@@ -1337,39 +1375,21 @@ class UpsController:
 
                 if shutdown_order == "remote_first":
                     if not remote_shutdown_triggered and remote_ready:
-                        remote_hosts = RemoteHostsManager.get_enabled()
-                        if remote_hosts:
-                            max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
-                            log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
-                            Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
-                            RemoteShutdown.shutdown_all()
-                            log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+                        self._execute_remote_shutdown()
                         remote_shutdown_triggered = True
                     if (self.config.get("shutdown_vms", True)
                             and not vms_shutdown_triggered
                             and vm_ready):
-                        log.warning(f"═══ 电池供电已达 {battery_seconds}s，关闭虚拟机！═══")
-                        HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
-                        Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
-                        self._shutdown_vms()
+                        self._execute_vm_shutdown(battery_seconds)
                         vms_shutdown_triggered = True
                 else:
                     if (self.config.get("shutdown_vms", True)
                             and not vms_shutdown_triggered
                             and vm_ready):
-                        log.warning(f"═══ 电池供电已达 {battery_seconds}s，关闭虚拟机！═══")
-                        HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
-                        Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
-                        self._shutdown_vms()
+                        self._execute_vm_shutdown(battery_seconds)
                         vms_shutdown_triggered = True
                     if not remote_shutdown_triggered and remote_ready:
-                        remote_hosts = RemoteHostsManager.get_enabled()
-                        if remote_hosts:
-                            max_remote_delay = max((h.get("shutdown_delay", 0) for h in remote_hosts), default=0)
-                            log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台, 最长延时 {max_remote_delay}s) ═══")
-                            Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
-                            RemoteShutdown.shutdown_all()
-                            log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+                        self._execute_remote_shutdown()
                         remote_shutdown_triggered = True
 
                 # ---- 步骤 3: 低电量检查（VM 和远程主机必须已关） ----
@@ -1416,6 +1436,28 @@ class UpsController:
         log.info("监控循环已退出")
 
     # ----------------------------------------------------------
+    #  关机辅助方法
+    # ----------------------------------------------------------
+
+    def _execute_vm_shutdown(self, battery_seconds: int):
+        """执行 VM 关机（含通知和历史记录）"""
+        log.warning(f"═══ 电池供电已达 {battery_seconds}s，关闭虚拟机！═══")
+        HistoryManager.add("VMS_SHUTDOWN_START", f"电池供电 {battery_seconds}s，开始关闭虚拟机")
+        Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
+        self._shutdown_vms()
+
+    def _execute_remote_shutdown(self):
+        """执行远程主机关机（含通知），无远程主机时静默跳过"""
+        remote_hosts = RemoteHostsManager.get_enabled()
+        if not remote_hosts:
+            return
+        log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
+        Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
+        RemoteShutdown.shutdown_all()
+        low_bat = self.config.get("low_battery_threshold", 20)
+        log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+
+    # ----------------------------------------------------------
     #  关机流程
     # ----------------------------------------------------------
 
@@ -1451,7 +1493,7 @@ class UpsController:
         for attempt, shutdown_cmd in enumerate(commands):
             try:
                 log.info(f"尝试关机 ({attempt + 1}): {shutdown_cmd}")
-                subprocess.run(shlex.split(shutdown_cmd), timeout=30)
+                subprocess.run(shlex.split(shutdown_cmd), capture_output=True, timeout=30)
                 shutdown_ok = True
                 break
             except Exception as e:
@@ -1472,6 +1514,13 @@ class UpsController:
         """关闭所有运行中的虚拟机"""
         vm_names = self.config.get("vm_names", [])
         if not vm_names:
+            # vm_names 为空时，检查是否是用户显式设为空列表（"不关任何 VM"）
+            try:
+                raw = json.loads(CONFIG_FILE.read_text())
+                if "vm_names" in raw:
+                    return  # 用户显式设为 []，不自动检测
+            except Exception:
+                pass
             try:
                 result = subprocess.run(
                     ["virsh", "-c", QEMU_URI, "list", "--state-running", "--name"],
@@ -1557,9 +1606,17 @@ class UpsController:
         """恢复供电后自动启动虚拟机（优先 vm_auto_start_names，否则回退 vm_names）"""
         vm_names = self.config.get("vm_auto_start_names", [])
         if not vm_names:
+            # vm_auto_start_names 为空时，检查是否是用户显式设为空列表
+            # （表示"不自动启动任何 VM"），还是未配置需要回退到 vm_names
+            try:
+                raw = json.loads(CONFIG_FILE.read_text())
+                if "vm_auto_start_names" in raw:
+                    return  # 用户显式设为 []，不自动启动
+            except Exception:
+                pass
             vm_names = self.config.get("vm_names", [])
-        if not vm_names:
-            return
+            if not vm_names:
+                return
 
         log.info(f"市电已恢复，尝试启动虚拟机: {', '.join(vm_names)}")
         started = []
@@ -2012,6 +2069,11 @@ def serve_web(controller: UpsController, args):
                     self._send_html(SETTINGS_HTML)
                     return
 
+                if self.path == "/favicon.ico":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+
                 html = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2160,13 +2222,8 @@ setInterval(fetchHistory, 10000);
                     body = self.rfile.read(length)
                     try:
                         data = json.loads(body)
-                        cfg = UpsConfig.reload()
-                        updates = []
-                        for key, value in data.items():
-                            UpsConfig.set_value(key, value)
-                            updates.append(key)
-                        UpsConfig.reload()
-                        self._send_json({"ok": True, "updated": updates})
+                        UpsConfig.batch_set(data)
+                        self._send_json({"ok": True, "updated": list(data.keys())})
                     except Exception as e:
                         self._send_json({"ok": False, "error": str(e)}, 400)
                     return
