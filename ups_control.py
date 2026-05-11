@@ -1319,7 +1319,22 @@ class UpsController:
         signal.signal(signal.SIGINT, handle_signal)
 
         self._stop_monitor = False
+        config_mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.exists() else 0
         while not self._stop_monitor:
+            # 检测配置文件是否被外部修改（如 Web 设置页），有变更时重新加载
+            try:
+                cur_mtime = CONFIG_FILE.stat().st_mtime
+            except OSError:
+                cur_mtime = 0
+            if cur_mtime != config_mtime:
+                config_mtime = cur_mtime
+                self.config = UpsConfig.reload()
+                poll = self.config.get("poll_interval", 5)
+                low_bat = self.config.get("low_battery_threshold", 20)
+                vm_delay = self.config.get("vm_shutdown_delay", self.config.get("vm_shutdown_lead", 30))
+                remote_delay = self.config.get("remote_shutdown_delay", self.config.get("remote_shutdown_lead", 30))
+                shutdown_order = self.config.get("shutdown_order", "vms_first")
+
             info = self.query()
 
             if info is None:
