@@ -88,6 +88,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vm_shutdown_delay": 30,       # 停电后 N 秒开始关闭 VM
     "vm_shutdown_timeout": 30,     # VM 关机等待超时（秒）
     "remote_shutdown_delay": 30,   # 停电后 N 秒开始关闭远程主机
+    "startup_grace_seconds": 120,  # 启动冷静期（秒）：期间只同步状态，不做任何关机动作
+    "offline_confirm_count": 3,    # 连续 N 次读到"电池供电"才确认为真停电
     "shutdown_order": "vms_first",
     "vm_names": [],
     "vm_auto_start_names": [],
@@ -947,7 +949,15 @@ class ApcaccessBackend(UpsBackend):
                 val = val.strip()
                 info.raw[key] = val
                 if key == "STATUS":
-                    info.online = val == "ONLINE"
+                    # apcupsd 的状态可能带后缀（如 "ONLINE NOBATT"、"ONBATT"、"COMMLOST"），
+                    # 不能用精确匹配，否则 "ONLINE NOBATT" 会被误判为停电。
+                    s = val.strip().upper()
+                    info.online = (
+                        s.startswith("ONLINE")
+                        or s.startswith("OL")
+                        or s.startswith("TRIM")
+                        or s.startswith("BOOST")
+                    )
                 elif key == "BCHARGE":
                     try:
                         v = val.replace("%", "").replace("Percent", "").strip()
@@ -1281,6 +1291,10 @@ class UpsController:
         remote_shutdown_triggered = False
         query_failures = 0
         disconnect_notified = False
+        # 启动冷静期 + 连续确认计数（防止开机瞬间 apcupsd 未就绪导致误判停电）
+        startup_grace_until = time.time() + float(self.config.get("startup_grace_seconds", 120))
+        offline_confirm_count = max(1, int(self.config.get("offline_confirm_count", 3)))
+        offline_streak = 0
 
         print("╔══════════════════════════════════════════╗")
         print("║     UPS 监控程序已启动                    ║")
@@ -1358,6 +1372,22 @@ class UpsController:
 
             now_online = info.online
 
+            # ---- 启动冷静期：开机后 N 秒内只同步状态，绝不触发任何关机动作 ----
+            if time.time() < startup_grace_until:
+                prev_online = now_online
+                time.sleep(poll)
+                continue
+
+            # ---- 连续确认：必须连续 N 次读到"电池供电"才认定为真停电 ----
+            if now_online:
+                offline_streak = 0
+            else:
+                offline_streak += 1
+                if offline_streak < offline_confirm_count:
+                    log.info(f"检测到疑似停电 ({offline_streak}/{offline_confirm_count})，等待确认...")
+                    time.sleep(poll)
+                    continue
+
             # 状态变化检测
             if prev_online and not now_online:
                 HistoryManager.add("POWER_LOST", "⚠ 市电中断，切换到电池供电!", info.to_dict())
@@ -1390,8 +1420,7 @@ class UpsController:
 
                 if shutdown_order == "remote_first":
                     if not remote_shutdown_triggered and remote_ready:
-                        self._execute_remote_shutdown()
-                        remote_shutdown_triggered = True
+                        remote_shutdown_triggered = self._execute_remote_shutdown()
                     if (self.config.get("shutdown_vms", True)
                             and not vms_shutdown_triggered
                             and vm_ready):
@@ -1404,8 +1433,7 @@ class UpsController:
                         self._execute_vm_shutdown(battery_seconds)
                         vms_shutdown_triggered = True
                     if not remote_shutdown_triggered and remote_ready:
-                        self._execute_remote_shutdown()
-                        remote_shutdown_triggered = True
+                        remote_shutdown_triggered = self._execute_remote_shutdown()
 
                 # ---- 步骤 3: 低电量检查（VM 和远程主机必须已关） ----
                 if info.battery_charge <= low_bat:
@@ -1422,8 +1450,8 @@ class UpsController:
                             remote_hosts = RemoteHostsManager.get_enabled()
                             if remote_hosts:
                                 log.warning(f"低电量 ({info.battery_charge:.0f}%)，立即关闭远程主机！")
-                                RemoteShutdown.shutdown_all()
-                            remote_shutdown_triggered = True
+                                # 内含"市电必须离线"的硬性校验，市电在线时会被拒绝
+                                remote_shutdown_triggered = self._execute_remote_shutdown()
                         # 本轮不关宿主机，等下一轮确认 VM/远程全部关完
                         log.info(f"已触发关机，等待 VM/远程主机完成后下一轮检查")
                     else:
@@ -1461,16 +1489,53 @@ class UpsController:
         Notifier.send("关闭VM", f"🖥️ 电池供电 {battery_seconds}s，开始关闭虚拟机...")
         self._shutdown_vms()
 
-    def _execute_remote_shutdown(self):
-        """执行远程主机关机（含通知），无远程主机时静默跳过"""
+    def _mains_offline_confirmed(self, checks: int = 2, gap: float = 2.0) -> bool:
+        """★ 远程关机的硬性前提：必须确认市电不在线。
+
+        连续 checks 次查询都必须明确报告"电池供电"；只要出现一次
+        市电在线 / 查询失败 / COMMLOST、SELFTEST 等不可信状态，
+        就返回 False —— 市电在线时绝不关闭远程主机（NAS 等）。
+        """
+        for i in range(checks):
+            info = self.query()
+            if info is None:
+                log.warning("远程关机保护：UPS 状态查询失败，拒绝关闭远程主机")
+                return False
+            status = str(info.raw.get("STATUS", "")).strip().upper()
+            if info.online:
+                log.warning(f"远程关机保护：市电在线 (STATUS={status or 'N/A'})，拒绝关闭远程主机")
+                return False
+            s = status.replace(" ", "")
+            on_battery = ("ONBATT" in s) or s.startswith("OB") or ("DISCHARG" in s)
+            if not on_battery:
+                log.warning(
+                    f"远程关机保护：UPS 状态不是可靠的电池供电 (STATUS={status or 'N/A'})，拒绝关闭远程主机"
+                )
+                return False
+            if i < checks - 1:
+                time.sleep(gap)
+        return True
+
+    def _execute_remote_shutdown(self) -> bool:
+        """执行远程主机关机（含通知），无远程主机时静默跳过。
+
+        ★ 安全门：只有在确认市电离线后才会真正执行；市电在线时绝不关闭远程主机。
+        返回值：True = 已完成或无需执行；False = 因市电在线/状态不可信被拒绝（可重试）。
+        """
         remote_hosts = RemoteHostsManager.get_enabled()
         if not remote_hosts:
-            return
+            return True
+        if not self._mains_offline_confirmed():
+            log.warning("✋ 已跳过远程主机关机（市电在线或 UPS 状态不可信）")
+            HistoryManager.add("REMOTE_SHUTDOWN_SKIPPED", "市电在线/状态未知，已拒绝关闭远程主机")
+            Notifier.send("跳过远程关机", "ℹ️ 市电在线，已取消远程主机（NAS 等）关机")
+            return False
         log.warning(f"═══ 开始关闭远程主机 ({len(remote_hosts)} 台) ═══")
         Notifier.send("关闭远程主机", f"🌐 开始关闭 {len(remote_hosts)} 台远程主机...")
         RemoteShutdown.shutdown_all()
         low_bat = self.config.get("low_battery_threshold", 20)
         log.info(f"远程主机已全部关闭，宿主机继续运行，等待低电量 ({low_bat}%) 关机")
+        return True
 
     # ----------------------------------------------------------
     #  关机流程
